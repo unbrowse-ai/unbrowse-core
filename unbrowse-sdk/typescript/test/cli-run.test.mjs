@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { appBundle, newestApp, onlyOursAt, oldCopyAt, passedOver, teamOf } from "../dist/cli.js";
+import { appBundle, ensureSkillInstalled, newestApp, onlyOursAt, oldCopyAt, passedOver, resolveOnPathSkippingSelf, splitPathEnv, teamOf } from "../dist/cli.js";
 import { fakeNode, json } from "./fake-node.mjs";
 
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -37,6 +37,43 @@ test("help, with or without a flag, lists what the command does and exits 0", ()
     assert.match(out, /^usage: unbrowse app \| unbrowse start/);
     for (const word of ["unbrowse mcp", "unbrowse browser install", "unbrowse share used", "unbrowse restart"]) assert.ok(out.includes(word), `${word} is listed`);
   }
+});
+
+test("help-all prints full usage and exits 0 without falling through to unb", () => {
+  const r = spawnSync(process.execPath, [cli, "--help-all"], { env: clean({ UNBROWSE_BIN: join(tmpdir(), "nowhere-help-all") }) });
+  assert.equal(r.status, 0, `unbrowse --help-all: ${r.stderr}`);
+  assert.match(r.stdout.toString(), /^usage: unbrowse app \| unbrowse start/);
+});
+
+test("PATH fallback skips directories and non-executable files named like the target binary", () => {
+  const badDir = tmp("path-dir");
+  mkdirSync(join(badDir, "unb"));
+  const nonExecDir = tmp("path-noexec");
+  writeFileSync(join(nonExecDir, "unb"), "#!/bin/sh\necho WRONG\n", { mode: 0o644 });
+  const shimDir = tmp("path-shim");
+  writeFileSync(join(shimDir, "unb"), "#!/bin/sh\nexec node /pkg/dist/cli.js \"$@\"\n", { mode: 0o755 });
+  const goodDir = tmp("path-good");
+  writeFileSync(join(goodDir, "unb"), "#!/bin/sh\necho GOOD_UNB:$*\n", { mode: 0o755 });
+  const r = spawnSync(process.execPath, [cli, "whoami"], {
+    env: clean({ UNBROWSE_BIN: "", PATH: `${badDir}:${nonExecDir}:${shimDir}:${goodDir}` }),
+  });
+  assert.equal(r.status, 0, `expected good unb on PATH, got stderr=${r.stderr}`);
+  assert.equal(r.stdout.toString().trim(), "GOOD_UNB:whoami");
+  assert.deepEqual(
+    splitPathEnv('C:\\Bin;"C:\\Program Files\\A;B\\bin";D:\\Tools', "win32"),
+    ["C:\\Bin", "C:\\Program Files\\A;B\\bin", "D:\\Tools"],
+  );
+  assert.equal(
+    resolveOnPathSkippingSelf("unb", { pathEnv: `${badDir}:${nonExecDir}:${shimDir}:${goodDir}`, platform: "darwin" }),
+    join(goodDir, "unb"),
+  );
+  // Concurrent/locked skill install leaves a valid SKILL.md and marker without throwing.
+  const home = tmp("skill-lock");
+  mkdirSync(join(home, ".claude"), { recursive: true });
+  ensureSkillInstalled(home);
+  assert.ok(existsSync(join(home, ".claude", "skills", "unbrowse", "SKILL.md")));
+  assert.ok(existsSync(join(home, ".claude", ".unbrowse-skill-synced")));
+  assert.ok(!existsSync(join(home, ".claude", ".unbrowse-skill.lock")));
 });
 
 // 4 Dec 2026 fresh-install benchmark (UNB-372), Fix A item 1:

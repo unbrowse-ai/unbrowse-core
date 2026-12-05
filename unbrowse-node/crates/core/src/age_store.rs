@@ -296,9 +296,64 @@ fn decode_hex_field(path: &Path, field: &str, value: &str) -> Result<Zeroizing<V
         .map_err(|e| KeystoreError::Unavailable(format!("{}: invalid {field} hex: {e}", path.display())))
 }
 
+struct StoreLock(PathBuf);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Cross-process lockfile serializing first-run initialization, migration, and updates to `keystore.age` and
+/// `.keystore.id` across concurrent processes sharing the same home directory.
+fn acquire_store_lock(store_path: &Path) -> Result<StoreLock, KeystoreError> {
+    let lock_path = store_path.with_extension("lock");
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", lock_path.display())))?;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let stale_after = std::time::Duration::from_secs(30);
+    loop {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&lock_path) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(StoreLock(lock_path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = std::fs::metadata(&lock_path) {
+                    if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > stale_after) {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(KeystoreError::Unavailable(format!(
+                        "{}: timed out waiting for keystore lock {}",
+                        store_path.display(),
+                        lock_path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(KeystoreError::Unavailable(format!("{}: {e}", lock_path.display())));
+            }
+        }
+    }
+}
+
 impl KeyStore for AgeKeyStore {
     fn get(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
         let _guard = self.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _flock = acquire_store_lock(&self.path)?;
         if let Some(payload) = self.read_payload()? {
             return match payload.key.as_deref() {
                 Some(k) if !k.is_empty() => Ok(Some(decode_hex_field(&self.path, "key", k)?)),
@@ -314,6 +369,7 @@ impl KeyStore for AgeKeyStore {
 
     fn set(&self, secret: &[u8]) -> Result<(), KeystoreError> {
         let _guard = self.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _flock = acquire_store_lock(&self.path)?;
         let mut payload = self.read_payload()?.unwrap_or(Payload { v: 1, key: None, seed: None });
         payload.v = 1;
         payload.key = Some(hex::encode(secret));
@@ -322,6 +378,7 @@ impl KeyStore for AgeKeyStore {
 
     fn seed(&self) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
         let _guard = self.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _flock = acquire_store_lock(&self.path)?;
         if let Some(payload) = self.read_payload()? {
             return match payload.seed.as_deref() {
                 Some(s) if !s.is_empty() => Ok(Some(decode_hex_field(&self.path, "seed", s)?)),
@@ -337,10 +394,33 @@ impl KeyStore for AgeKeyStore {
 
     fn set_seed(&self, entropy: &[u8]) -> Result<(), KeystoreError> {
         let _guard = self.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _flock = acquire_store_lock(&self.path)?;
         let mut payload = self.read_payload()?.unwrap_or(Payload { v: 1, key: None, seed: None });
         payload.v = 1;
         payload.seed = (!entropy.is_empty()).then(|| hex::encode(entropy));
         self.write_payload(&payload)
+    }
+
+    fn init_if_absent(&self, entropy: &[u8], secret: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, KeystoreError> {
+        let _guard = self.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _flock = acquire_store_lock(&self.path)?;
+        if let Some(payload) = self.read_payload()? {
+            if let Some(k) = payload.key.as_deref().filter(|k| !k.is_empty()) {
+                return Ok(Some(decode_hex_field(&self.path, "key", k)?));
+            }
+        }
+        if let Some(payload) = self.try_migrate()? {
+            if let Some(k) = payload.key.as_deref().filter(|k| !k.is_empty()) {
+                return Ok(Some(decode_hex_field(&self.path, "key", k)?));
+            }
+        }
+        let payload = Payload {
+            v: 1,
+            key: Some(hex::encode(secret)),
+            seed: (!entropy.is_empty()).then(|| hex::encode(entropy)),
+        };
+        self.write_payload(&payload)?;
+        Ok(None)
     }
 }
 
@@ -381,9 +461,32 @@ fn load_or_create_sealed_identity(
     };
     let bytes = serde_json::to_vec(&envelope)
         .map_err(|e| KeystoreError::Unavailable(format!("{}: serialize sealed identity: {e}", seal_path.display())))?;
-    unbrowse_files::private::write(seal_path, &bytes)
-        .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", seal_path.display())))?;
-    Ok(identity)
+    if let Some(parent) = seal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", seal_path.display())))?;
+    }
+    // Atomically create `.keystore.id` without overwriting an existing sealed identity written by another caller.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(seal_path) {
+        Ok(mut f) => {
+            f.write_all(&bytes)
+                .and_then(|()| f.sync_all())
+                .map_err(|e| KeystoreError::Unavailable(format!("{}: {e}", seal_path.display())))?;
+            Ok(identity)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            load_sealed_identity(seal_path, machine_id_override)?.ok_or_else(|| {
+                KeystoreError::Unavailable(format!("{}: sealed identity vanished after creation", seal_path.display()))
+            })
+        }
+        Err(e) => Err(KeystoreError::Unavailable(format!("{}: {e}", seal_path.display()))),
+    }
 }
 
 fn load_sealed_identity(
@@ -501,10 +604,16 @@ fn read_host_machine_id() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("ioreg")
-            .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-            .output()
-            .ok()?;
+        // Try absolute `/usr/sbin/ioreg` first so restricted subprocess PATHs (`/usr/bin:/bin`) still find it.
+        let out = ["/usr/sbin/ioreg", "ioreg"]
+            .into_iter()
+            .find_map(|bin| {
+                std::process::Command::new(bin)
+                    .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+            })?;
         let text = String::from_utf8(out.stdout).ok()?;
         for line in text.lines() {
             if line.contains("IOPlatformUUID") {
@@ -520,10 +629,17 @@ fn read_host_machine_id() -> Option<String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let out = std::process::Command::new("reg")
-            .args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])
-            .output()
-            .ok()?;
+        let sys_root = std::env::var_os("SystemRoot").unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        let abs = PathBuf::from(sys_root).join("System32").join("reg.exe");
+        let out = [abs.as_os_str(), std::ffi::OsStr::new("reg")]
+            .into_iter()
+            .find_map(|bin| {
+                std::process::Command::new(bin)
+                    .args(["query", r"HKLM\SOFTWARE\Microsoft\Cryptography", "/v", "MachineGuid"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+            })?;
         let text = String::from_utf8(out.stdout).ok()?;
         for line in text.lines() {
             if line.contains("MachineGuid") {
@@ -778,5 +894,51 @@ mod tests {
         assert_eq!(store3.seed().unwrap().unwrap().as_slice(), orig_seed.as_slice());
         assert!(std::fs::read(&path3).unwrap().starts_with(b"age-encryption.org/v1\n"));
         let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    /// Regression (Nov 27 vs staging, C6): concurrent first-run processes creating `.keystore.id` and `keystore.age`
+    /// in the same folder must never clobber `.keystore.id` and brick `keystore.age`; every caller must agree on one
+    /// readable key and sealed identity.
+    #[test]
+    fn concurrent_first_run_age_stores_preserve_one_sealed_identity_and_key() {
+        let dir = temp_dir("concurrent-init");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let dir = dir.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = AgeKeyStore::new(
+                    dir.join(KEYSTORE_FILE),
+                    AgeUnlock::MachineSealed {
+                        seal_path: dir.join(SEAL_FILE),
+                        machine_id_override: Some(Some("race-host".into())),
+                    },
+                    None,
+                    None,
+                );
+                b.wait();
+                load_or_create(&store)
+            }));
+        }
+        let mut addrs = Vec::new();
+        for h in handles {
+            let res = h.join().unwrap().expect("concurrent first-run must not brick keystore");
+            addrs.push(res.address);
+        }
+        for a in &addrs {
+            assert_eq!(a, &addrs[0], "all concurrent first-run callers must read the same address");
+        }
+        let check = AgeKeyStore::new(
+            dir.join(KEYSTORE_FILE),
+            AgeUnlock::MachineSealed {
+                seal_path: dir.join(SEAL_FILE),
+                machine_id_override: Some(Some("race-host".into())),
+            },
+            None,
+            None,
+        );
+        assert_eq!(load_or_create(&check).unwrap().address, addrs[0]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -24,8 +24,11 @@ pub fn view(a: *App, c: *ui.Context) void {
             const sec = section(c, "General", "Control whether Unbrowse is active and whether you earn by sharing your APIs.");
             defer sec.end();
             toggle(a, c, "Pause Unbrowse", "AI apps get a clear refusal while paused.", s.paused, "paused");
-            shareSimple(a, c, s.share_routes);
+            toggle(a, c, "Join the peer network", "Share and fetch routes with other Unbrowse users. Off keeps all routes on this computer.", s.peer_network, "peer_network");
+            shareSimple(a, c, s.share_routes, s.peer_network);
         }
+        look.rule(c);
+        remote(a, c);
         look.rule(c);
         payingSimple(a, c, s.max_fetch_usdc);
         look.rule(c);
@@ -102,17 +105,24 @@ pub fn view(a: *App, c: *ui.Context) void {
     }
 }
 
-/// Simple Mode sharing toggle: On ("used") or Off ("off").
-fn shareSimple(a: *App, c: *ui.Context, mode: []const u8) void {
+/// Simple Mode sharing toggle: On ("used") or Off ("off"), reflecting peer_network so opting out on first run
+/// never appears as active sharing; turning it on also rejoins the peer network.
+fn shareSimple(a: *App, c: *ui.Context, mode: []const u8, peer_network: bool) void {
     ui.key(c, "share_simple");
     const r = ui.div(c).row().wFull().gap(16).itemsStart();
     defer r.end();
     const w = ui.div(c).column().grow().gap(2);
     look.label(c, "Make money sharing your APIs");
-    look.small(c, "Share site connections you learn so other users can pay to use them. Your logins never leave your computer.");
+    look.small(c, if (peer_network)
+        "Share site connections you learn so other users can pay to use them. Your logins never leave your computer."
+    else
+        "Peer network is off, so your routes stay on this computer. Turning this on rejoins the peer network and shares routes.");
     w.end();
-    var v = !std.mem.eql(u8, mode, "off");
-    if (look.toggle(c, &v)) a.saveSetting("share_routes", .{ .string = if (v) "used" else "off" });
+    var v = peer_network and !std.mem.eql(u8, mode, "off");
+    if (look.toggle(c, &v)) {
+        if (v and !peer_network) a.saveSetting("peer_network", .{ .bool = true });
+        a.saveSetting("share_routes", .{ .string = if (v) "used" else "off" });
+    }
 }
 
 /// Simple Mode per-request spend limit.

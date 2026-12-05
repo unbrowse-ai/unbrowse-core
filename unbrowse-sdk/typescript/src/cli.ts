@@ -22,7 +22,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, cpSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -38,7 +38,7 @@ const NODE_COMMANDS = new Set([
 ]);
 
 /** A program's file name here: Windows' end in .exe. */
-function exe(program: string, platform = process.platform): string {
+function exe(program: string, platform: string = process.platform): string {
   return platform === "win32" ? `${program}.exe` : program;
 }
 
@@ -411,6 +411,8 @@ function installSkill(to = join(homedir(), ".claude", "skills", "unbrowse")): { 
 
 /** Marker recording the skill content digest already synced into `~/.claude/skills/unbrowse`. */
 const SKILL_SYNCED = ".unbrowse-skill-synced";
+const SKILL_LOCK = ".unbrowse-skill.lock";
+const SKILL_LOCK_STALE_MS = 30_000;
 
 /** Stable SHA-256 digest of a skill folder's file hashes. */
 function skillDigest(dir: string): string {
@@ -418,10 +420,31 @@ function skillDigest(dir: string): string {
   return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
 }
 
+function tryAcquireSkillLock(lockPath: string): number | undefined {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return openSync(lockPath, "wx");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > SKILL_LOCK_STALE_MS) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Lazily installs the package's agent skill into `<home>/.claude/skills/unbrowse` on first CLI run when Claude Code
  * is present (`<home>/.claude` exists). Runs at most once per skill content digest so npm 11+ / `--ignore-scripts`
- * installs work without a `postinstall` script while preserving any edits the owner makes afterward. Never throws.
+ * installs work without a `postinstall` script while preserving any edits the owner makes afterward. Serialized with
+ * an exclusive lockfile so concurrent first-run invocations never race `rmSync`/`cpSync`. Never throws.
  */
 export function ensureSkillInstalled(home = homedir()): void {
   const claudeDir = join(home, ".claude");
@@ -430,12 +453,27 @@ export function ensureSkillInstalled(home = homedir()): void {
   if (!from) return;
   const to = join(claudeDir, "skills", "unbrowse");
   const marker = join(claudeDir, SKILL_SYNCED);
+  const lockPath = join(claudeDir, SKILL_LOCK);
   try {
     const digest = skillDigest(from);
     if (existsSync(marker) && readFileSync(marker, "utf8").trim() === digest) return;
-    const done = installSkill(to);
-    writeFileSync(marker, `${digest}\n`);
-    if (done.kept) console.error(`unbrowse: ${saySkill(done)}`);
+    const fd = tryAcquireSkillLock(lockPath);
+    if (fd === undefined) return;
+    try {
+      if (existsSync(marker) && readFileSync(marker, "utf8").trim() === digest) return;
+      const done = installSkill(to);
+      const markerTmp = `${marker}.${process.pid}.tmp`;
+      writeFileSync(markerTmp, `${digest}\n`);
+      renameSync(markerTmp, marker);
+      if (done.kept) console.error(`unbrowse: ${saySkill(done)}`);
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+      rmSync(lockPath, { force: true });
+    }
   } catch (e) {
     console.error(`unbrowse: the skill wasn't put in ~/.claude/skills/unbrowse (${(e as Error).message}); \`unbrowse skill\` does it.`);
   }
@@ -479,19 +517,68 @@ function makeRunnable(dir: string, programs: string[]) {
   }
 }
 
-/** Looks up `program` on PATH, skipping any entry that resolves back to this CLI wrapper itself. */
-function resolveOnPathSkippingSelf(program: string): string | undefined {
-  const selfReal = realpathSync(fileURLToPath(import.meta.url));
-  const name = exe(program);
-  for (const entry of (process.env.PATH ?? "").split(delimiter)) {
-    if (!entry) continue;
+/** Splits a PATH string into directories, preserving semicolons inside double-quoted entries on Windows. */
+export function splitPathEnv(raw: string, platform: string = process.platform): string[] {
+  if (platform !== "win32") return raw.split(delimiter).filter(Boolean);
+  const out: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === ";" && !inQuotes) {
+      if (cur) out.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function isRunnableFile(candidate: string, platform: string = process.platform): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    if (platform !== "win32") accessSync(candidate, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isSelfShim(candidate: string): boolean {
+  try {
+    const st = statSync(candidate);
+    if (st.size >= 4096) return false;
+    const raw = readFileSync(candidate);
+    if (raw.includes(0)) return false;
+    const text = raw.toString("utf8");
+    return text.includes("dist/cli.js") || text.includes("dist\\cli.js");
+  } catch {
+    return false;
+  }
+}
+
+/** Looks up `program` on PATH, skipping directories, non-executables, and any entry that resolves back to this CLI wrapper itself. */
+export function resolveOnPathSkippingSelf(
+  program: string,
+  opts?: { pathEnv?: string; platform?: string; selfPath?: string },
+): string | undefined {
+  const platform = opts?.platform ?? process.platform;
+  const selfReal = realpathSync(opts?.selfPath ?? fileURLToPath(import.meta.url));
+  const name = exe(program, platform);
+  const pathEnv = opts?.pathEnv ?? process.env.PATH ?? "";
+  for (const entry of splitPathEnv(pathEnv, platform)) {
     const candidate = join(entry, name);
-    if (!existsSync(candidate)) continue;
+    if (!isRunnableFile(candidate, platform)) continue;
     try {
       if (realpathSync(candidate) === selfReal) continue;
     } catch {
       continue;
     }
+    if (isSelfShim(candidate)) continue;
     return candidate;
   }
   return undefined;
@@ -520,6 +607,7 @@ function main(args: string[]): number {
     case "help":
     case "--help":
     case "-h":
+    case "--help-all":
       console.log(
         "usage: unbrowse app | unbrowse start [--from <tag>] | unbrowse onboard | unbrowse update [channel stable|canary|auto] | unbrowse restart\n" +
           "       unbrowse do <goal> [--url <page>] | unbrowse browse <command…> | unbrowse search [words]\n" +

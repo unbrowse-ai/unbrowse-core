@@ -1138,14 +1138,21 @@ fn shell_write_allowed(argv: &[&str]) -> Result<(), String> {
     shell_owner_yes(keys.as_ref(), root_in_file(), &question)
 }
 
-/// A shell replaces the node's key only while no node runs here: a running node holds the key it read from the system's
-/// keystore from the first read of the run (`vault.unlock-once`), and would go on signing and sealing with the one
-/// replaced. A key in a file is read from the file each time, so nothing holds it.
-fn no_node_holds_the_key() -> Result<(), String> {
-    if !root_in_file() && listening_here(store::api_port()) {
+/// Pure predicate for [`no_node_holds_the_key`]: a running node caches its root key in memory whenever it uses the
+/// system keystore (`HELD`, `!in_file`) OR the release age-encrypted keystore (`HELD_AGE`, `in_file && !dev`). Only a
+/// dev build reading a plaintext key file (`dev && in_file`) rereads the file on every use.
+fn check_no_node_holds_the_key(dev: bool, in_file: bool, listening: bool) -> Result<(), String> {
+    if (!in_file || !dev) && listening {
         return Err("the node is running here, and holds its key until it stops: stop it first (quit the app, or stop its service), then run this again".into());
     }
     Ok(())
+}
+
+/// A shell replaces the node's key only while no node runs here: a running node holds the key it read from the system's
+/// keystore (`HELD`) or release age-encrypted keystore (`HELD_AGE`) from the first read of the run (`vault.unlock-once`),
+/// and would go on signing and sealing with the one replaced. Only a dev plaintext key file is reread each time.
+fn no_node_holds_the_key() -> Result<(), String> {
+    check_no_node_holds_the_key(DEV, root_in_file(), listening_here(store::api_port()))
 }
 
 /// `wallet restore`, from a shell: the key the words make, in the node's key's place, on the owner's yes.
@@ -5526,6 +5533,19 @@ mod tests {
         assert!(root_goes_in_a_file(false, true, false, true, true, kept), "the owner's folder on Linux");
         assert_eq!(ignored_key_file(false, true, true, true, file), None);
         assert_eq!(ignored_key_file(true, true, true, true, file), None, "a dev build's key is another file");
+    }
+
+    /// Regression (Nov 27 vs staging, C1): a running release node using the age-encrypted keystore (`in_file = true`,
+    /// `dev = false`, cached in `HELD_AGE`) holds its key in memory just like an OS keystore node, so `wallet restore`
+    /// and `wallet import` must refuse while it is listening.
+    #[test]
+    fn running_release_node_using_age_keystore_blocks_shell_key_replacement() {
+        assert!(check_no_node_holds_the_key(false, true, true).is_err(), "release AgeKeyStore node holds key in HELD_AGE");
+        assert!(check_no_node_holds_the_key(false, false, true).is_err(), "release OS keystore node holds key in HELD");
+        assert!(check_no_node_holds_the_key(true, false, true).is_err(), "dev OS keystore node holds key in HELD");
+        assert!(check_no_node_holds_the_key(true, true, true).is_ok(), "dev plaintext file is reread on each use");
+        assert!(check_no_node_holds_the_key(false, true, false).is_ok(), "stopped release node allows restore/import");
+        assert!(check_no_node_holds_the_key(false, false, false).is_ok(), "stopped OS keystore node allows restore/import");
     }
 
     /// In a folder of the node's own a root key's file already there is the key, asked for or not, on every system: a

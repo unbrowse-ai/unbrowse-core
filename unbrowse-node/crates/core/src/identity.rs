@@ -85,9 +85,11 @@ pub fn load_or_create(store: &dyn KeyStore) -> Result<Identity, IdentityError> {
             break (entropy, key);
         }
     };
-    // The words first: a key in the store with no words beside it would read as a node made before seed words.
-    store.set_seed(&*entropy)?;
-    store.set(&*key)?;
+    // Store seed + key atomically when absent so concurrent first-run processes converge on one identity.
+    if let Some(existing) = store.init_if_absent(&*entropy, &*key)? {
+        let secret = SecretKey::from_slice(&existing).map_err(|_| IdentityError::CorruptKey)?;
+        return Ok(Identity { address: Address::from_public_key(&secret.public_key()), created: false });
+    }
     let secret = SecretKey::from_slice(&*key).map_err(|_| IdentityError::CorruptKey)?;
     Ok(Identity { address: Address::from_public_key(&secret.public_key()), created: true })
 }

@@ -111,7 +111,10 @@ fn subcommand_help(args: &[String]) -> Option<&'static str> {
     if matches!(first, "--help" | "-h" | "help") {
         return Some(UNB_USAGE);
     }
-    if !args[1..].iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+    // Only treat `-h`/`--help` as a subcommand help request when it is the sole flag immediately following
+    // the subcommand (e.g. `unb do --help`, `unbrowse inspect -h`), never when it appears inside goal text
+    // or trailing arguments (e.g. `unb do "find" "--help" "docs" --url ...`).
+    if !(args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h")) {
         return None;
     }
     Some(match first {
@@ -123,6 +126,10 @@ fn subcommand_help(args: &[String]) -> Option<&'static str> {
         "open" => "usage: unb open <unbrowse://link>",
         "logins" => "usage: unb logins",
         "whoami" => "usage: unb whoami",
+        "status" => "usage: unbrowse status",
+        "connect" => "usage: unbrowse connect [index|first] [--claude|--cursor|--codex|--windsurf|--cline|--all] [--dry-run]",
+        "grant" => "usage: unb grant <index>",
+        "mcp" => "usage: unb mcp [--agent <index|first>] [--peer <peer-id> --addr <multiaddr>]",
         "judge" => "usage: unb judge <route id> <right|wrong> [--url <page>] [--why <text>] [--what <words>] [--fields <path,...>] [--writes|--reads] [--bounty <id> --entry <entry>]",
         "report" => "usage: unb report <kind> <summary...> --expected <what> --got <what> [--route <id>] [--goal <words>] [--url <page>] [--tool <tool>] [--error <text>]",
         "setup" => "usage: unb setup [accept_terms|sign_in|connect_apps|tools|web|connect_site <host>]",
@@ -156,6 +163,9 @@ fn main() -> ExitCode {
     if let Some(help) = subcommand_help(&args) {
         println!("{help}");
         return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("status") {
+        return status(&base);
     }
     if args.first().map(String::as_str) == Some("connect") {
         return connect(&base, &args[1..]);
@@ -839,8 +849,22 @@ fn do_parts(args: &[String]) -> Option<DoParts> {
                 }
                 ask_id = Some(id);
             }
+            s if s.starts_with("--ask=") => {
+                let id = s["--ask=".len()..].trim().to_string();
+                if id.is_empty() {
+                    return None;
+                }
+                ask_id = Some(id);
+            }
             "--wait" => {
                 let secs: u64 = it.next()?.parse().ok()?;
+                if secs == 0 {
+                    return None;
+                }
+                wait_secs = secs.min(DO_MAX_WAIT_SECS);
+            }
+            s if s.starts_with("--wait=") => {
+                let secs: u64 = s["--wait=".len()..].trim().parse().ok()?;
                 if secs == 0 {
                     return None;
                 }
@@ -1335,10 +1359,52 @@ fn programs_dir() -> std::path::PathBuf {
     program_path().parent().map(|d| d.to_path_buf()).unwrap_or_default()
 }
 
+/// Checks whether the node is running at `base` via `GET /v1/health` (no agent token needed).
+fn status(base: &str) -> ExitCode {
+    let http = client(std::time::Duration::from_secs(5));
+    let res = http
+        .get(format!("{base}/v1/health"))
+        .send()
+        .map_err(|e| e.to_string())
+        .and_then(|r| {
+            let code = r.status();
+            if !code.is_success() {
+                return Err(format!("HTTP {code}"));
+            }
+            r.json::<Value>().map_err(|e| e.to_string())
+        });
+    let (line, code) = format_status(base, res);
+    if code == ExitCode::SUCCESS {
+        println!("{line}");
+    } else {
+        eprintln!("{line}");
+    }
+    code
+}
+
+fn format_status(base: &str, health: Result<Value, String>) -> (String, ExitCode) {
+    match health {
+        Ok(v) if v["alive"].as_bool() == Some(true) => {
+            let state = if v["ready"].as_bool() == Some(true) { "ready" } else { "starting" };
+            let mut msg = format!("Unbrowse is running at {base} ({state})");
+            if let Some(waiting) = waiting_on_owner(&v) {
+                msg.push_str(&format!("\n{waiting}"));
+            }
+            (msg, ExitCode::SUCCESS)
+        }
+        Ok(_) => (format!("Unbrowse answered unexpectedly at {base}"), ExitCode::FAILURE),
+        Err(e) => (
+            format!("Unbrowse is not running at {base} ({e}). Start it with `unbrowse app` or `unbrowse start`."),
+            ExitCode::FAILURE,
+        ),
+    }
+}
+
 /// The words that are this program's own, which `unbrowse` passes on here rather than to the node. Everything else typed
 /// as `unbrowse` is one of the node's commands (`unbrowse vault …`, `unbrowse update`).
 const OWN_WORDS: &[&str] = &[
     "do", "search", "call", "browse", "challenge", "open", "logins", "whoami", "report", "judge", "connect", "grant", "mcp", "setup", "install", "skill", "where", "app", "start",
+    "status", "inspect", "observe", "walk",
 ];
 
 /// Whether this program was run as `unbrowse`, the name a person types, rather than `unb`.
@@ -2237,9 +2303,30 @@ mod tests {
         assert_eq!(subcommand_help(&a(&["help"])), Some(UNB_USAGE));
         assert_eq!(subcommand_help(&a(&["do", "check"])), None);
         assert_eq!(subcommand_help(&a(&["unknown", "--help"])), None);
-        for cmd in ["do", "search", "call", "browse", "challenge", "open", "logins", "whoami", "judge", "report", "setup", "inspect", "observe", "walk"] {
+        for cmd in ["do", "search", "call", "browse", "challenge", "open", "logins", "whoami", "status", "connect", "grant", "mcp", "judge", "report", "setup", "inspect", "observe", "walk"] {
             assert!(subcommand_help(&a(&[cmd, "--help"])).is_some_and(|u| u.contains("usage:")), "{cmd}");
         }
+        // Regression (Nov 27 vs staging, C2 & C3): `--help`/`-h` inside goal text or trailing arguments must NOT
+        // be hijacked by `subcommand_help`; `OWN_WORDS` must include status/inspect/observe/walk; `--wait=`/`--ask=`
+        // must parse as flags rather than leaking into `inputs`.
+        assert_eq!(subcommand_help(&a(&["do", "find", "--help", "docs", "--url", "https://example.com"])), None);
+        assert_eq!(subcommand_help(&a(&["report", "bug", "saw -h flag", "--expected", "a", "--got", "b"])), None);
+        for w in ["status", "inspect", "observe", "walk"] {
+            assert!(OWN_WORDS.contains(&w), "OWN_WORDS must include {w}");
+            assert!(own_named("unbrowse", &a(&[w, "--help"])).is_none(), "unbrowse {w} --help stays in unb");
+        }
+        let eq = do_parts(&a(&["find", "price", "--wait=30", "--ask=ask_9"])).expect("do_parts --wait= --ask=");
+        assert_eq!(eq.wait_ms, 30_000);
+        assert_eq!(eq.ask_id.as_deref(), Some("ask_9"));
+        assert!(eq.inputs.is_empty(), "--wait=/--ask= must not leak into inputs: {:?}", eq.inputs);
+        assert!(do_parts(&a(&["--wait=0"])).is_none());
+        assert!(do_parts(&a(&["--ask="])).is_none());
+        let (ok_line, ok_code) = format_status("http://127.0.0.1:7788", Ok(json!({ "alive": true, "ready": true })));
+        assert_eq!(ok_code, ExitCode::SUCCESS);
+        assert!(ok_line.contains("running at http://127.0.0.1:7788 (ready)"), "{ok_line}");
+        let (down_line, down_code) = format_status("http://127.0.0.1:7788", Err("connection refused".into()));
+        assert_eq!(down_code, ExitCode::FAILURE);
+        assert!(down_line.contains("not running"), "{down_line}");
 
         // Granted token fallback & terms_accepted_in.
         let dir = std::env::temp_dir().join(format!("unb-first-run-unit-{}", std::process::id()));
