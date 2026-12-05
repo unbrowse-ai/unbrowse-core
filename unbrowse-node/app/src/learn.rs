@@ -417,11 +417,18 @@ fn walk_read(walks: &Walks, url: &str, id: &str, who: &str, eye: Sink) -> Result
         // no window never reaches here.
         if let Err(unbrowse_learn::MintError::Browser(said)) = &jar {
             if !crate::browsers::headless_only() {
-                if let Some(endpoint) = handoff_endpoint(said) {
-                    eprintln!("   [mint] the door is open in a window: pass it; the walk resumes in that browser");
-                    std::thread::sleep(HANDOFF_WAIT);
-                    mint.cdp_endpoint = Some(endpoint);
-                    jar = mint.mint(&parsed);
+                if let Some((state, endpoint)) = handoff_info(said) {
+                    eprintln!("   [mint] the door is open in a window ({state}): waiting for clearance before resuming");
+                    match wait_for_handoff(state, &endpoint, HANDOFF_WAIT) {
+                        HandoffOutcome::Reconnect => {
+                            mint.cdp_endpoint = Some(endpoint);
+                            jar = mint.mint(&parsed);
+                        }
+                        HandoffOutcome::Closed => {
+                            jar = mint.mint(&parsed);
+                        }
+                        HandoffOutcome::Stopped => {}
+                    }
                 }
             }
         }
@@ -1417,13 +1424,102 @@ fn keep_as(walks: &Walks, walk: &str, index: usize, what: &str, extra: &[(String
 /// resumes in that same browser once they have passed it. A test bank with no person waits it out and records the
 /// site's answer, as it should.
 const HANDOFF_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+/// Brief settle before retrying in the same headed browser when no interactive challenge can be solved by a person
+/// (a bare refusal, or a window running on an invisible display).
+const HANDOFF_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How often a waiting handoff checks for caller cancellation or browser closure.
+const HANDOFF_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// The DevTools address a headed walk left open for its owner, from the engine's refusal, read as the engine writes
-/// it and nothing looser: `mint unresolved (<state>); browser left open for verification; reconnect at <address>`,
-/// the state one of its own words and the address the whole rest. Only a DevTools socket of a browser on this machine
-/// (a loopback `ws://` address with a port, at `/devtools/browser/…`) is the browser the walk launched: any other
-/// address, or any other shape of the words, is not reconnected to, and the walk ends as the site answered.
-fn handoff_endpoint(said: &str) -> Option<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandoffProbe {
+    Waiting,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Ready,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandoffOutcome {
+    Reconnect,
+    Closed,
+    Stopped,
+}
+
+fn has_display() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("DISPLAY").ok().is_some_and(|v| !v.is_empty())
+            || std::env::var("WAYLAND_DISPLAY").ok().is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+fn probe_handoff(endpoint: &str) -> HandoffProbe {
+    let Ok(url) = url::Url::parse(endpoint) else { return HandoffProbe::Closed };
+    let Some(port) = url.port() else { return HandoffProbe::Closed };
+    let addr: std::net::SocketAddr = match url.host() {
+        Some(url::Host::Ipv4(ip)) => (ip, port).into(),
+        Some(url::Host::Ipv6(ip)) => (ip, port).into(),
+        _ => (std::net::Ipv4Addr::LOCALHOST, port).into(),
+    };
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).is_ok() {
+        HandoffProbe::Waiting
+    } else {
+        HandoffProbe::Closed
+    }
+}
+
+fn wait_for_handoff(state: &str, endpoint: &str, max_wait: std::time::Duration) -> HandoffOutcome {
+    wait_for_handoff_with(
+        state,
+        has_display(),
+        max_wait,
+        HANDOFF_SETTLE,
+        HANDOFF_POLL,
+        unbrowse_learn::mint::asked_to_stop,
+        || probe_handoff(endpoint),
+    )
+}
+
+fn wait_for_handoff_with(
+    state: &str,
+    visible_display: bool,
+    max_wait: std::time::Duration,
+    settle: std::time::Duration,
+    poll_every: std::time::Duration,
+    mut stopped: impl FnMut() -> bool,
+    mut probe: impl FnMut() -> HandoffProbe,
+) -> HandoffOutcome {
+    // A bare refusal has no interactive check for a person to pass, and an invisible display cannot be seen by one:
+    // allow only a short settle before retrying in the same browser rather than sleeping 90s (5 Dec 2026 benchmark
+    // rerun, T12, UNB-387).
+    let interactive = state == "challenge" && visible_display;
+    let budget = if interactive { max_wait } else { settle.min(max_wait) };
+    let start = std::time::Instant::now();
+    loop {
+        if stopped() {
+            return HandoffOutcome::Stopped;
+        }
+        if interactive {
+            match probe() {
+                HandoffProbe::Ready => return HandoffOutcome::Reconnect,
+                HandoffProbe::Closed => return HandoffOutcome::Closed,
+                HandoffProbe::Waiting => {}
+            }
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= budget {
+            return HandoffOutcome::Reconnect;
+        }
+        std::thread::sleep(poll_every.min(budget.saturating_sub(elapsed)));
+    }
+}
+
+/// The state and DevTools address a headed walk left open for its owner, read strictly as the engine writes it.
+fn handoff_info(said: &str) -> Option<(&str, String)> {
     let rest = said.strip_prefix("mint unresolved (")?;
     let (state, rest) = rest.split_once(')')?;
     if state.is_empty() || !state.bytes().all(|b| b.is_ascii_lowercase()) {
@@ -1437,7 +1533,17 @@ fn handoff_endpoint(said: &str) -> Option<String> {
         url::Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
     };
     let devtools = url.path().strip_prefix("/devtools/browser/").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
-    (url.scheme() == "ws" && loopback && url.port().is_some() && devtools && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none()).then(|| url.to_string())
+    (url.scheme() == "ws" && loopback && url.port().is_some() && devtools && url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none()).then(|| (state, url.to_string()))
+}
+
+/// The DevTools address a headed walk left open for its owner, from the engine's refusal, read as the engine writes
+/// it and nothing looser: `mint unresolved (<state>); browser left open for verification; reconnect at <address>`,
+/// the state one of its own words and the address the whole rest. Only a DevTools socket of a browser on this machine
+/// (a loopback `ws://` address with a port, at `/devtools/browser/…`) is the browser the walk launched: any other
+/// address, or any other shape of the words, is not reconnected to, and the walk ends as the site answered.
+#[cfg_attr(not(test), allow(dead_code))]
+fn handoff_endpoint(said: &str) -> Option<String> {
+    handoff_info(said).map(|(_, endpoint)| endpoint)
 }
 
 /// Every cookie a later step derived from an earlier response, but that the walk's own later call already sent, is the
@@ -3294,6 +3400,11 @@ fn route_of_by(trace: &Trace, index: usize, what: &str, root: &str, on_load: boo
                         ));
                         goal::holding_with_rendered_links(rows, anchors, &fields, &values, &route.what)
                             .map(|result| result.holding.covered.len())
+                            .or_else(|| {
+                                (holding.answers_without_client_links(&route.what, &fields)
+                                    && holding.has_record_fields(&route.what, &fields))
+                                .then_some(holding.covered.len())
+                            })
                     })
                 });
             route.heard.document_records = route.heard.records_at.is_some();
@@ -4592,7 +4703,7 @@ fn fails_goal(e: &Exchange, goal: &str, page: &str, asked: &[String], landed: &s
     if list && !e.is_main_document() && elsewhere && h.covered.is_empty() && h.records <= 1 {
         return Some("it is another site's call, and its answer lists nothing and holds none of what was asked for: it was told about the page, and answers nothing".into());
     }
-    if !h.has_shapes() {
+    if !h.has_shapes_for(goal, &fields) {
         let shaped: Vec<&str> = fields.iter().filter(|f| f.shape != goal::Shape::Plain).map(|f| f.word.as_str()).collect();
         return Some(format!("its answer holds no {}", shaped.join(" or ")));
     }
@@ -4889,7 +5000,7 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         let (Some(c), false) = (view.candidates.iter().find(|c| c.index == i), noise) else { continue };
         let e = &trace.exchanges[i];
         let h = holding_of(e, &fields, query_values, goal);
-        let shapes = h.has_shapes();
+        let shapes = h.has_shapes_for(goal, &fields);
         let covered = !h.covered.is_empty();
         let answers = shapes && (covered || answers_goal(e, c, goal, query_values));
         let fails = fails_goal(e, goal, &view.url, query_values, &landed(trace), trace);
@@ -4911,6 +5022,11 @@ fn rule_pick(trace: &Trace, view: &WalkView, goal: &str, query_values: &[String]
         {
             held.push((h, score, i, reasons));
         }
+    }
+    // Any candidate carrying every requested shape (including literal links) strictly beats one whose links are
+    // constructed client-side from record IDs (UNB-386).
+    if held.iter().any(|(h, ..)| h.has_shapes()) {
+        held.retain(|(h, ..)| h.has_shapes());
     }
     // A search's suggestions echo the term back in strings while the call that answers — or the page that renders it —
     // holds records. When the walk holds either, the words are a hint, never the answer: an autocomplete endpoint was
@@ -8229,6 +8345,42 @@ mod tests {
         ] {
             assert_eq!(handoff_endpoint(refused), None, "{refused}");
         }
+    }
+
+    /// 5 Dec 2026 benchmark rerun (T12, UNB-387): a walk waiting on an open verification window must poll the browser
+    /// for clearance (and stop promptly on ready, close, or stop) rather than blindly sleeping `HANDOFF_WAIT` (90 s).
+    #[test]
+    fn a_handoff_window_is_polled_for_clearance_instead_of_blind_sleeping() {
+        let src = include_str!("learn.rs").split("\nmod tests {").next().unwrap_or_default();
+        assert!(
+            !src.contains("thread::sleep(HANDOFF_WAIT)"),
+            "learn.rs must poll the open verification window instead of blindly sleeping HANDOFF_WAIT (90s)"
+        );
+        let max_wait = Duration::from_secs(10);
+        let settle = Duration::from_millis(15);
+        let poll = Duration::from_millis(5);
+        // A bare refusal settles briefly instead of waiting 90s even on a visible display.
+        let t0 = std::time::Instant::now();
+        let out = wait_for_handoff_with("refused", true, max_wait, settle, poll, || false, || HandoffProbe::Waiting);
+        assert_eq!(out, HandoffOutcome::Reconnect);
+        assert!(t0.elapsed() < Duration::from_secs(1), "refused handoff waited {:?}", t0.elapsed());
+        // An invisible display (Xvfb) cannot be clicked by a human: settle briefly instead of waiting 90s.
+        let t1 = std::time::Instant::now();
+        let out = wait_for_handoff_with("challenge", false, max_wait, settle, poll, || false, || HandoffProbe::Waiting);
+        assert_eq!(out, HandoffOutcome::Reconnect);
+        assert!(t1.elapsed() < Duration::from_secs(1), "displayless challenge waited {:?}", t1.elapsed());
+        // An interactive challenge on a visible display exits immediately on Ready, Closed, or Stopped.
+        let mut polls = 0usize;
+        let out = wait_for_handoff_with("challenge", true, max_wait, settle, poll, || false, || {
+            polls += 1;
+            if polls >= 2 { HandoffProbe::Ready } else { HandoffProbe::Waiting }
+        });
+        assert_eq!(out, HandoffOutcome::Reconnect);
+        assert_eq!(polls, 2);
+        let out = wait_for_handoff_with("challenge", true, max_wait, settle, poll, || false, || HandoffProbe::Closed);
+        assert_eq!(out, HandoffOutcome::Closed);
+        let out = wait_for_handoff_with("challenge", true, max_wait, settle, poll, || true, || HandoffProbe::Waiting);
+        assert_eq!(out, HandoffOutcome::Stopped);
     }
 
 

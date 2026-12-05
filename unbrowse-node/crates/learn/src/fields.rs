@@ -581,6 +581,12 @@ fn richest_list_of<'f>(fields: &[&'f Field], among: Option<&std::collections::Ha
     if let Some(best) = several.iter().copied().filter(|l| allowed(l) && held(l) >= 3).max_by_key(|l| (most(l) * held(l), std::cmp::Reverse(l.len()))) {
         return Some(best);
     }
+    // When filtering to lists that echoed an input (`among`), do not settle for a single-element outer envelope
+    // (such as a `[[key, {filters, results}]]` tuple whose filter chip echoed the query) while real multi-record
+    // lists exist inside it: let the caller fall back to the richest multi-record list.
+    if among.is_some() && several.iter().any(|l| held(l) >= 3) {
+        return None;
+    }
     by_list.into_iter().filter(|(l, (n, _))| !l.is_empty() && allowed(l) && *n >= 3).max_by_key(|(l, (n, sole))| (!*sole, *n, std::cmp::Reverse(l.len()))).map(|(l, _)| l)
 }
 
@@ -2699,7 +2705,6 @@ mod tests {
         });
         let free_chosen = defaults_on(&paths(&free_items), "search free apps with names and prices", &[], "https://apps.example/");
         assert!(free_chosen.iter().any(|p| p == "items[].price"), "all-zero fallback still keeps price when no non-zero exists: {free_chosen:?}");
-
         // Non-money uniform zero fields (e.g. `offset: 0`) must stay preferred over deeper non-zero nested fields.
         let offsets = json!({
             "items": [
@@ -2773,6 +2778,65 @@ mod tests {
         assert!(
             bistro_d.iter().any(|p| p == "menu[].name") && bistro_d.iter().any(|p| p == "menu[].price"),
             "restaurant menu[] beside hours[] must not be stripped as site chrome: {bistro_d:?}"
+        );
+    }
+
+    /// 5 Dec 2026 benchmark rerun (T11, UNB-386): a single-element outer tuple envelope (`[[key, {filters, results}]]`)
+    /// whose filter chip echoes the city query must not hijack `main_list` away from the real multi-record listings
+    /// array inside it, or price fields from sibling lists crowd out every listing's title.
+    #[test]
+    fn a_single_element_outer_envelope_echoing_the_query_never_displaces_its_multi_record_list() {
+        let stay = |id: usize, title: &str, price: &str| json!({
+            "id": format!("stay-{id}"),
+            "title": title,
+            "nameLocalized": { "text": format!("{title} near station {id}") },
+            "avgRating": format!("4.8{id}"),
+            "structuredDisplayPrice": {
+                "primaryLine": {
+                    "price": price,
+                    "accessibilityLabel": format!("{price} for 1 night"),
+                    "orderedComponents": [{ "originalPrice": "$80 SGD" }, { "discountedPrice": price }]
+                },
+                "explanationData": {
+                    "priceDetails": [{ "items": [{ "priceString": price, "description": "1 night" }] }]
+                }
+            }
+        });
+        let stays = vec![
+            stay(1, "Rental unit in Naniwa Ward", "$48 SGD"),
+            stay(2, "Serviced apartment in Nishinari Ward", "$40 SGD"),
+            stay(3, "Studio in Chuo Ward", "$62 SGD"),
+            stay(4, "Guest room in Kita Ward", "$55 SGD"),
+        ];
+        let answer = json!({
+            "niobeClientData": [[
+                "StaysSearch:abc",
+                {
+                    "data": {
+                        "staysSearch": {
+                            "filters": { "filterState": [{ "value": { "stringValue": "Osaka" } }, { "value": { "stringValue": "homes" } }] },
+                            "searchResults": stays,
+                            "interleaved": stays,
+                            "mapSearchResults": stays
+                        }
+                    }
+                }
+            ]]
+        });
+        let all = paths(&answer);
+        let chosen = defaults_on(
+            &all,
+            "search stays in Osaka with listing names, prices and links",
+            &["Osaka".to_string()],
+            "https://www.stays.example/s/Osaka/homes",
+        );
+        assert!(
+            chosen.iter().any(|p| p.ends_with(".title")),
+            "multi-record stays list must keep listing titles beside prices: {chosen:?}"
+        );
+        assert!(
+            chosen.iter().any(|p| p.contains("structuredDisplayPrice")),
+            "multi-record stays list must keep listing prices: {chosen:?}"
         );
     }
 }

@@ -4876,6 +4876,13 @@ fn a_reply_is_never_over_the_ceiling() {
     let (n, h, args) = (node.clone(), headers.clone(), json!({ "route_id": listed.id, "fields": ["*"] }).to_string());
     let (_, Json(v)) = rt.block_on(async move { answer_http(p, n, h, HashMap::new(), HashMap::new(), args.as_bytes()).await });
     assert!(serde_json::to_vec(&v).unwrap().len() <= ceiling && v["outcome"] == "answered_cut", "{}", v["truncated"]);
+    // A list goal cut down to a single item cannot answer ok:true (UNB-385).
+    let mut tiny_list = listed.clone();
+    tiny_list.fields = vec!["items[].id".into(), "items[].about".into()];
+    tiny_list.judged.fields = true;
+    let giant = "z".repeat(ceiling);
+    let cut_one = crate::run::as_a_reply(&tiny_list, &HashMap::new(), &[], json!({ "items": [{ "id": 1, "about": giant }, { "id": 2, "about": giant }] }).into(), 5, false);
+    assert_eq!(cut_one["ok"].as_bool(), Some(false), "a list cut down to 1 item must not report ok:true: {cut_one}");
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -5242,6 +5249,12 @@ fn a_document_walk_and_its_replay_keep_the_links_to_their_structured_records() {
     let warm = rt.block_on(do_goal(&node, &agent, next)).unwrap();
     assert_eq!(warm["result"]["browser"], false);
     assert_eq!(warm["result"]["data"]["links"], cold["data"]["links"]);
+    // Single-thing SSR page and embedded stays with IDs/prices (client-built links) both pass holds_goal (UNB-386).
+    let ssr_article = json!({ "title": "Market update", "text": "Market update\nBy Jo Writer\nFri 4 Dec 2026\nBody text.", "links": [] });
+    assert!(goal::holds_goal(&ssr_article, "article headline, author, date and body text"));
+    assert!(!goal::holds_goal(&ssr_article, "list news stories with dates"));
+    let ssr_stays = json!({ "searchResults": (1..=4).map(|i| json!({ "title": format!("Stay {i}"), "propertyId": format!("id-{i}"), "price": format!("${} SGD", 100 + i * 10) })).collect::<Vec<_>>() });
+    assert!(goal::holds_goal(&ssr_stays, "search stays in Osaka with listing names, prices and links"));
     let _ = std::fs::remove_dir_all(&home);
 }
 
