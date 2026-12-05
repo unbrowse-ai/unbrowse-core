@@ -99,11 +99,9 @@ def findings(root, binary):
             dst = copy / name
             dst.parent.mkdir(parents=True, exist_ok=True)
             if src.is_symlink():
+                # Git stores only the link target string in a symlink blob; never dereference into untracked files.
                 target = os.readlink(src).encode("utf-8", errors="surrogateescape")
-                if src.is_file():
-                    dst.write_bytes(target + b"\n" + src.read_bytes())
-                else:
-                    dst.write_bytes(target + b"\n")
+                dst.write_bytes(target + b"\n")
             elif src.is_file():
                 shutil.copyfile(src, dst)
         report = pathlib.Path(tmp) / "report.json"

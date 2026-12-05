@@ -357,20 +357,26 @@ function verdict(root, env, w, { hours, end } = {}) {
 async function main() {
   const cmd = argv[0], env = argv[1] ?? "staging";
   const root = resolve(arg("root", process.cwd())), manifestPath = resolve(root, arg("manifest", ".deploy/manifest.json"));
-  const m = readManifestOr(manifestPath);
-  if (!m) { console.error(`no manifest at ${manifestPath}`); process.exit(2); }
-  if (["start", "tick", "judge"].includes(cmd)) {
-    const missing = unfilled(manifestPath);
+  const p = paths(root, env);
+  const requireFilled = (path) => {
+    const missing = unfilled(path);
     if (missing.length) {
-      console.error(`TRAFFIC_FAIL ${manifestPath}: ${missing.join(", ")} is not set (the environment, or ~/.config/unbrowse/deploy.env); nothing was done`);
+      console.error(`TRAFFIC_FAIL ${path}: ${missing.join(", ")} is not set (the environment, or ~/.config/unbrowse/deploy.env); nothing was done`);
       process.exit(2);
     }
-  }
-  const p = paths(root, env);
-  if (cmd === "start") return start(root, manifestPath, env, m);
-  if (cmd === "tick") process.exit(await tick(root, env));
-  if (cmd === "stop") {
+  };
+  if (cmd === "tick") {
     const w = readJson(p.window);
+    if (w && !w.stopped && w.manifest) requireFilled(w.manifest);
+    process.exit(await tick(root, env));
+  }
+  const w = readJson(p.window);
+  const activeManifest = cmd === "judge" && w?.manifest ? w.manifest : manifestPath;
+  const m = readManifestOr(activeManifest);
+  if (!m) { console.error(`no manifest at ${activeManifest}`); process.exit(2); }
+  if (cmd === "start" || cmd === "judge") requireFilled(activeManifest);
+  if (cmd === "start") return start(root, manifestPath, env, m);
+  if (cmd === "stop") {
     if (!w) { console.log(`TRAFFIC_IDLE env=${env}: nothing to stop`); return; }
     stopTimer(w.unit, w.scheduler);
     if (!w.stopped) writeFileSync(p.window, JSON.stringify({ ...w, stopped: { at: new Date().toISOString(), why: arg("why", "stopped by hand") } }, null, 2));
@@ -378,7 +384,6 @@ async function main() {
     return;
   }
   if (cmd === "status") {
-    const w = readJson(p.window);
     if (!w) { console.log(`TRAFFIC_IDLE env=${env}: no soak window`); return; }
     const rounds = readRounds(p.rounds), v = readJson(p.verdict);
     console.log(`window ${w.startedAt} .. ${w.until}, every ${w.everyMinutes} min, ${w.scheduler}${w.unit ? ` (${w.unit})` : ""}${w.stopped ? `; stopped ${w.stopped.at}: ${w.stopped.why}` : ""}`);
@@ -388,7 +393,7 @@ async function main() {
     return;
   }
   if (cmd === "judge") {
-    const plan = trafficPlan(m, env), w = readJson(p.window);
+    const plan = trafficPlan(m, env);
     if (!plan.run.length) { console.log(`TRAFFIC_NONE env=${env}: ${plan.off}`); process.exit(4); }
     if (!w) { console.log(`FAIL no simulated people have used ${env} since its last deploy (no .deploy/.soak/${env}.json): deploy it through the train (deploy.mjs ${env}) and they start`); console.log(`SOAK_FAIL worker=* reasons=1 source=sims`); process.exit(1); }
     const v = verdict(root, env, w, { hours: arg("hours"), end: arg("end") });

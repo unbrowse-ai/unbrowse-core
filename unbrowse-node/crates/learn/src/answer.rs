@@ -883,6 +883,24 @@ fn in_page_chrome(form: scraper::ElementRef<'_>) -> bool {
         .any(|el| matches!(el.value().name(), "header" | "nav" | "footer" | "aside"))
 }
 
+fn form_has_visible_control(form: scraper::ElementRef<'_>) -> bool {
+    let control_sel = scraper::Selector::parse("button, input").expect("static selector");
+    form.select(&control_sel).any(|ctrl| {
+        if ctrl.value().name() == "input"
+            && ctrl.value().attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+        {
+            return false;
+        }
+        !std::iter::once(ctrl)
+            .chain(
+                ctrl.ancestors()
+                    .filter_map(scraper::ElementRef::wrap)
+                    .take_while(|anc| anc.id() != form.id()),
+            )
+            .any(element_is_hidden)
+    })
+}
+
 fn form_sign_in_info(doc: &scraper::Html) -> Vec<(bool, bool, bool)> {
     let form_sel = scraper::Selector::parse("form").expect("static selector");
     doc.select(&form_sel)
@@ -891,7 +909,7 @@ fn form_sign_in_info(doc: &scraper::Html) -> Vec<(bool, bool, bool)> {
             let hidden = std::iter::once(form)
                 .chain(form.ancestors().filter_map(scraper::ElementRef::wrap))
                 .any(element_is_hidden);
-            (is_login, !hidden, in_page_chrome(form))
+            (is_login, !hidden && form_has_visible_control(form), in_page_chrome(form))
         })
         .collect()
 }
@@ -1494,6 +1512,14 @@ mod tests {
         let mut header_login = ex("GET", "https://blog.example/note", 200, header_login_article);
         header_login.response_mime = "text/html".into();
         assert!(!is_sign_in_wall(&header_login), "optional login form inside header chrome must not mark a short public article as a sign-in wall");
+
+        let hidden_inputs_only_oauth = r#"<!doctype html><html><head><title>Quick Note | Blog</title></head><body>
+            <main><article><h1>Quick Note</h1><p>Short readable public article.</p></article></main>
+            <form action="/oauth/callback" method="post"><input type="hidden" name="state" value="abc"/></form>
+        </body></html>"#;
+        let mut hidden_only = ex("GET", "https://blog.example/note", 200, hidden_inputs_only_oauth);
+        hidden_only.response_mime = "text/html".into();
+        assert!(!is_sign_in_wall(&hidden_only), "hidden-inputs-only OAuth helper form must not turn a public page into a sign-in wall");
     }
 
     /// A feed served as one line of XML reads as its items, each by its children's texts: RSS's items, Atom's entries

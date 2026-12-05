@@ -167,4 +167,18 @@ fn a_call_naming_another_of_the_sites_sections_is_read_as_about_that_other_thing
     let (t_asked, t_others) = goal_sections(&tours_trace, "travel.example", "find flight prices", &["Tours".into()]);
     assert!(t_asked.contains("flight") && !t_others.contains("tour"), "destination query value must not become an unrelated section: {t_others:?}");
     assert!(!about_another_section(&tours_api, &t_asked, &t_others), "fares API for city Tours must not be disqualified");
+
+    // An ordinary sort parameter (`?sort=popular` or `{"sort":"popular"}`) must not disqualify the fares API even when
+    // the page also links to `/popular`, while an explicit `?vertical=hotels` selector still identifies another section.
+    let pop_page = make_ex("https://travel.example/flights", r#"<html><body><nav><a href="/flights">Flights</a><a href="/popular">Popular</a><a href="/hotels">Hotels</a></nav></body></html>"#, true);
+    let sort_api = make_ex("https://travel.example/api/fares?sort=popular", r#"{"fares":[{"price":"$120"}]}"#, false);
+    let mut post_sort = make_ex("https://travel.example/api/fares", r#"{"fares":[{"price":"$120"}]}"#, false);
+    post_sort.method = "POST".into();
+    post_sort.request_body = Some(r#"{"sort":"popular"}"#.into());
+    let vertical_hotels = make_ex("https://travel.example/api/search?vertical=hotels", r#"{"hotels":[{"price":"$99"}]}"#, false);
+    let pop_trace = Trace { exchanges: vec![pop_page, sort_api.clone(), post_sort.clone(), vertical_hotels.clone()], inputs: Vec::new() };
+    let (p_asked, p_others) = goal_sections(&pop_trace, "travel.example", "find flight prices", &[]);
+    assert!(!about_another_section(&sort_api, &p_asked, &p_others), "sort=popular must not disqualify fares API");
+    assert!(!about_another_section(&post_sort, &p_asked, &p_others), "JSON sort=popular must not disqualify fares API");
+    assert!(about_another_section(&vertical_hotels, &p_asked, &p_others), "explicit vertical=hotels still names another section");
 }

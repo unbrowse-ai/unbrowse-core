@@ -132,7 +132,8 @@ pub fn reap_left_by_the_dead(dir: &Path) -> usize {
 }
 
 /// Whether a process command line names `profile` as a complete path token (not a prefix of a sibling directory like
-/// `try-1` matching `try-10`), ignoring Windows `\\?\` verbatim prefixes and, on Windows, ASCII letter case.
+/// `try-1` matching `try-10` or `"C:\profiles\try-1 backup"`), ignoring Windows `\\?\` verbatim prefixes and, on
+/// Windows, ASCII letter case.
 fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bool) -> bool {
     let needle = profile.strip_prefix(r"\\?\").unwrap_or(profile).trim_end_matches(['\\', '/']);
     if needle.is_empty() {
@@ -144,17 +145,37 @@ fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bo
         (cmdline.into(), needle.into())
     };
     let bytes = hay.as_bytes();
+    let mut quote_at = vec![None; bytes.len() + 1];
+    let mut active: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        quote_at[i] = active;
+        if matches!(b, b'"' | b'\'') {
+            if active == Some(b) {
+                active = None;
+            } else if active.is_none() {
+                active = Some(b);
+            }
+        }
+    }
+    quote_at[bytes.len()] = active;
     let mut start = 0;
     while let Some(rel) = hay[start..].find(pat.as_ref()) {
         let at = start + rel;
         let end = at + pat.len();
-        let before_ok = at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b'=' | b'"' | b'\'');
-        let after_ok = match bytes.get(end).copied() {
-            None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'') => true,
-            Some(b'\\' | b'/') => matches!(bytes.get(end + 1).copied(), None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'')),
-            _ => false,
+        let after_sep = if matches!(bytes.get(end).copied(), Some(b'\\' | b'/')) { end + 1 } else { end };
+        let matched = match quote_at[at] {
+            Some(q) => {
+                let before_ok = at > 0 && (bytes[at - 1] == q || bytes[at - 1] == b'=');
+                let after_ok = bytes.get(after_sep).copied() == Some(q);
+                before_ok && after_ok
+            }
+            None => {
+                let before_ok = at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b'=');
+                let after_ok = matches!(bytes.get(after_sep).copied(), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
+                before_ok && after_ok
+            }
         };
-        if before_ok && after_ok {
+        if matched {
             return true;
         }
         start = at + 1;
@@ -404,6 +425,24 @@ mod every_system_tests {
             r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="C:\profiles\try-1""#,
             r"C:\profiles\try-1",
             true
+        ));
+        assert!(
+            !command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="C:\profiles\try-1 backup""#,
+                r"C:\profiles\try-1",
+                true
+            ),
+            "space inside a quoted profile path must not terminate the profile token"
+        );
+        assert!(command_line_names_profile(
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" "--user-data-dir=C:\My Profiles\try-1""#,
+            r"C:\My Profiles\try-1",
+            true
+        ));
+        assert!(command_line_names_profile(
+            "chrome --user-data-dir=/Users/alice/Application Support/try-1 --headless",
+            "/Users/alice/Application Support/try-1",
+            false
         ));
     }
 

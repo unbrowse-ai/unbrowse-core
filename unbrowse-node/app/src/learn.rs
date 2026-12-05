@@ -3959,24 +3959,54 @@ fn goal_sections(trace: &Trace, site: &str, goal: &str, query_values: &[String])
     (asked, others)
 }
 
-/// Whether a call is about another of the site's sections than the goal's: its own words (its path, its query's
-/// values, the names its request sends: `IN_FEED_ATTRACTION_BANNER`) name one of `others` and none of `asked`. The
-/// page's own document is the page asked for, never about something else.
+/// Whether a call is about another of the site's sections than the goal's: its own path, a section-selecting query
+/// parameter (`?vertical=hotels`, `?category=tours`), or a non-sort/non-search JSON request identifier
+/// (`placement_name: "IN_FEED_ATTRACTION_BANNER"`) names one of `others` and none of `asked`. Ordinary sort/filter or
+/// search-input parameters (`?sort=popular`, `?destination=Tours`) do not name another section. The page's own
+/// document is the page asked for, never about something else.
 fn about_another_section(e: &Exchange, asked: &std::collections::BTreeSet<String>, others: &std::collections::BTreeSet<String>) -> bool {
     if asked.is_empty() || others.is_empty() || e.is_main_document() {
         return false;
+    }
+    fn key_norm(k: &str) -> String {
+        k.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+    }
+    fn is_section_param(k: &str) -> bool {
+        matches!(
+            key_norm(k).as_str(),
+            "section" | "vertical" | "category" | "type" | "product" | "placement" | "placementname"
+            | "widget" | "service" | "module" | "op" | "operation" | "operationname" | "opname"
+            | "action" | "target" | "entity" | "domain" | "channel" | "kind"
+        )
+    }
+    fn is_sort_or_input_key(k: &str) -> bool {
+        matches!(
+            key_norm(k).as_str(),
+            "sort" | "sortby" | "order" | "orderby" | "dir" | "direction"
+            | "q" | "query" | "search" | "searchstring" | "keyword" | "term"
+            | "destination" | "origin" | "city" | "location" | "from" | "to"
+            | "locale" | "lang" | "language" | "currency" | "page" | "limit" | "offset" | "cursor"
+        )
     }
     fn names(v: &serde_json::Value, depth: usize, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) if s.chars().count() <= 80 && !s.contains(char::is_whitespace) => out.extend(path_words(s)),
             serde_json::Value::Array(a) if depth < 6 => a.iter().take(16).for_each(|x| names(x, depth + 1, out)),
-            serde_json::Value::Object(o) if depth < 6 => o.values().for_each(|x| names(x, depth + 1, out)),
+            serde_json::Value::Object(o) if depth < 6 => {
+                for (k, x) in o {
+                    if !is_sort_or_input_key(k) {
+                        names(x, depth + 1, out);
+                    }
+                }
+            }
             _ => {}
         }
     }
     let mut words = path_words(e.url.path());
-    for (_, value) in e.url.query_pairs() {
-        words.extend(path_words(&value));
+    for (key, value) in e.url.query_pairs() {
+        if is_section_param(&key) {
+            words.extend(path_words(&value));
+        }
     }
     if let Some(sent) = e.request_body.as_deref().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()) {
         names(&sent, 0, &mut words);

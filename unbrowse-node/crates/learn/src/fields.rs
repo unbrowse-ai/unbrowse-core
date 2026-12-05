@@ -1001,8 +1001,8 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     #[derive(Clone, Copy)]
     enum Near {
         OwnVarying(usize),
-        OwnNonZero(usize),
         PartVarying(usize),
+        AnyNonZero(usize),
         Any(usize),
     }
     let is_zero = |f: &Field| {
@@ -1019,23 +1019,27 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     let nearest_of = |candidates: Vec<&&Field>, list: &str, prefer_non_zero: bool| -> Option<Near> {
         let min_steps = |it: Vec<&&Field>| it.into_iter().map(|f| steps_down(&f.path[list.len()..])).min();
         // Prefer a record's own varying field first (a part's photo time varies from part to part). For money fields,
-        // prefer a direct non-zero value next, then a varying field in a part (such as `blocks[].finalPrice.amount`)
-        // so an all-zero placeholder price never wins. Non-money fields keep valid zero values on the record.
+        // when every direct field is zero (an all-zero placeholder like `averagePricePerNight: 0`), prefer a varying
+        // price in a part (`blocks[].finalPrice.amount`). When nothing varies, stay at the shallowest depth (tie-breaking
+        // same-depth non-zero over zero) so a real zero `price: 0` is never replaced by a deeper `original.price: 180`.
         let own_varying: Vec<&&Field> = candidates.iter().copied().filter(|f| f.varies && records_of(&f.path) == list).collect();
         if let Some(n) = min_steps(own_varying) {
             return Some(Near::OwnVarying(n));
         }
         if prefer_non_zero {
-            let own_non_zero: Vec<&&Field> = candidates.iter().copied().filter(|f| !is_zero(f) && records_of(&f.path) == list).collect();
-            if let Some(n) = min_steps(own_non_zero) {
-                return Some(Near::OwnNonZero(n));
-            }
-            let part_varying: Vec<&&Field> = candidates.iter().copied().filter(|f| f.varies).collect();
-            if let Some(n) = min_steps(part_varying) {
-                return Some(Near::PartVarying(n));
+            let own: Vec<&&Field> = candidates.iter().copied().filter(|f| records_of(&f.path) == list).collect();
+            if own.is_empty() || own.iter().all(|f| is_zero(f)) {
+                let part_varying: Vec<&&Field> = candidates.iter().copied().filter(|f| f.varies).collect();
+                if let Some(n) = min_steps(part_varying) {
+                    return Some(Near::PartVarying(n));
+                }
             }
         }
-        min_steps(candidates).map(Near::Any)
+        let min = min_steps(candidates.clone())?;
+        if prefer_non_zero && candidates.iter().any(|f| !is_zero(f) && steps_down(&f.path[list.len()..]) == min) {
+            return Some(Near::AnyNonZero(min));
+        }
+        Some(Near::Any(min))
     };
     let nearest = |shape: Shape, list: &str| {
         nearest_of(usable.iter().filter(|f| looks_like(f, shape) && f.path.starts_with(list)).collect(), list, shape == Shape::Money)
@@ -1069,51 +1073,62 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     };
     let nearest_ok = |f: &Field, found: Option<Near>, list: &str| match found {
         Some(Near::OwnVarying(n)) => f.varies && records_of(&f.path) == list && steps_down(&f.path[list.len()..]) <= n,
-        Some(Near::OwnNonZero(n)) => !is_zero(f) && records_of(&f.path) == list && steps_down(&f.path[list.len()..]) <= n,
         Some(Near::PartVarying(n)) => f.varies && steps_down(&f.path[list.len()..]) <= n,
+        Some(Near::AnyNonZero(n)) => !is_zero(f) && steps_down(&f.path[list.len()..]) <= n,
         Some(Near::Any(n)) => steps_down(&f.path[list.len()..]) <= n,
         None => true,
     };
+    // Precompute per-wanted-word summaries once (O(|wanted| * |usable|)) rather than rescanning `usable` per field.
+    let wanted_cache: Vec<_> = wanted
+        .iter()
+        .map(|w| {
+            let in_list = main_list.map(|list| (nearest_named(w, list), nearest(w.shape, list)));
+            let non_bool_beside = main_list.is_some()
+                && usable.iter().any(|g| {
+                    g.kind != "true/false"
+                        && records_of(&g.path).is_empty()
+                        && requested_text(g, &w.word).unwrap_or_else(|| name_words(leaf(&g.path)).iter().any(|k| same_word(k, &w.word)))
+                });
+            let non_bool_other = usable.iter().any(|g| {
+                g.kind != "true/false"
+                    && !(main_list.is_some() && records_of(&g.path).is_empty())
+                    && by_word(g, &w.word)
+            });
+            (w, in_list, non_bool_beside, non_bool_other)
+        })
+        .collect();
     for f in &usable {
         let figure = f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok());
         // Outside the records, in an answer that has them, a key above the field names nothing: `request.search.root`
         // is no field of a search's.
         let beside = main_list.is_some() && records_of(&f.path).is_empty();
-        let by_name = wanted.iter().any(|w| {
+        let in_main = main_list.filter(|l| f.path.starts_with(*l));
+        let by_name = wanted_cache.iter().any(|&(w, in_list, non_bool_beside, non_bool_other)| {
             let named = if beside { requested_text(f, &w.word).unwrap_or_else(|| name_words(leaf(&f.path)).iter().any(|k| same_word(k, &w.word))) } else { by_word(f, &w.word) };
             // A word the goal asks for is the record's own field too: the nearest the word names, not each part's.
-            let own = match main_list.filter(|l| f.path.starts_with(*l)) {
-                Some(list) => {
-                    let (found, exact_near, non_bool_only) = nearest_named(w, list);
-                    (!non_bool_only || f.kind != "true/false")
-                        && (nearest_ok(f, found, list) || (exact_near.is_some() && exact_names(&f.path, &w.word) && nearest_ok(f, exact_near, list)))
-                }
-                None => {
-                    let matches_here = |g: &Field| {
-                        let g_beside = main_list.is_some() && records_of(&g.path).is_empty();
-                        g_beside == beside
-                            && if g_beside {
-                                requested_text(g, &w.word).unwrap_or_else(|| name_words(leaf(&g.path)).iter().any(|k| same_word(k, &w.word)))
-                            } else {
-                                by_word(g, &w.word)
-                            }
-                    };
-                    let non_bool = usable.iter().any(|g| g.kind != "true/false" && matches_here(g));
-                    !non_bool || f.kind != "true/false"
-                }
-            };
-            (named && own) || (w.now && figure && traded(&f.path))
+            let own = named
+                && match (in_main, in_list) {
+                    (Some(list), Some(((found, exact_near, non_bool_only), _))) => {
+                        (!non_bool_only || f.kind != "true/false")
+                            && (nearest_ok(f, found, list) || (exact_near.is_some() && exact_names(&f.path, &w.word) && nearest_ok(f, exact_near, list)))
+                    }
+                    _ => {
+                        let non_bool = if beside { non_bool_beside } else { non_bool_other };
+                        !non_bool || f.kind != "true/false"
+                    }
+                };
+            own || (w.now && figure && traded(&f.path))
         });
-        let by_look = wanted.iter().any(|w| {
+        let by_look = wanted_cache.iter().any(|&(w, in_list, _, _)| {
             looks_like(f, w.shape)
-                && match main_list.filter(|l| f.path.starts_with(*l)) {
-                    Some(list) => {
-                        nearest_ok(f, nearest(w.shape, list), list)
+                && match (in_main, in_list) {
+                    (Some(list), Some(((named_near, _, _), shape_near))) => {
+                        nearest_ok(f, shape_near, list)
                             && !(w.shape == Shape::Money
                                 && is_zero(f)
-                                && matches!(nearest_named(w, list).0, Some(Near::OwnVarying(_) | Near::OwnNonZero(_) | Near::PartVarying(_))))
+                                && matches!(named_near, Some(Near::OwnVarying(_) | Near::AnyNonZero(_) | Near::PartVarying(_))))
                     }
-                    None => true,
+                    _ => true,
                 }
         });
         if (by_name || by_look) && (f.kind != "long text" || wanted.iter().any(|w| requested_text(f, &w.word) == Some(true))) {
@@ -2659,13 +2674,26 @@ mod tests {
         let name_field = long_all.iter().find(|f| f.path.ends_with(".displayName.text")).expect("displayName.text");
         assert!(name_field.short, "short name in subsequent records under search() must set short=true");
 
-        // Uniform non-zero vs zero placeholder (single item or identical prices, numeric or formatted money), and all-zero fallback.
+        // Same-depth non-zero money beats same-depth zero placeholders (numeric or formatted), while a shallower real
+        // zero `price: 0` on discounted/free items is never replaced by a deeper non-varying `original.price: 180`.
         let one_item = json!({
-            "items": [{ "name": "Room A", "averagePrice": 0, "priceText": "$0.00", "price": { "total": 180 } }]
+            "items": [{ "name": "Room A", "averagePrice": 0, "priceText": "$0.00", "price": 180 }]
         });
         let one_chosen = defaults_on(&paths(&one_item), "search rooms with names and prices", &[], "https://stays.example/");
-        assert!(one_chosen.iter().any(|p| p == "items[].price.total"), "non-zero price must beat zero placeholder: {one_chosen:?}");
+        assert!(one_chosen.iter().any(|p| p == "items[].price"), "same-depth non-zero price must beat zero placeholder: {one_chosen:?}");
         assert!(!one_chosen.iter().any(|p| p == "items[].priceText"), "formatted zero money must not beat real price: {one_chosen:?}");
+        let discounted_free = json!({
+            "items": [
+                { "name": "Free Item A", "price": 0, "original": { "price": 180 } },
+                { "name": "Free Item B", "price": 0, "original": { "price": 180 } }
+            ]
+        });
+        let free_discount_chosen = defaults_on(&paths(&discounted_free), "list items with names and prices", &[], "https://shop.example/");
+        assert!(free_discount_chosen.iter().any(|p| p == "items[].price"), "real zero price must stay preferred: {free_discount_chosen:?}");
+        assert!(
+            !free_discount_chosen.iter().any(|p| p == "items[].original.price"),
+            "deeper undiscounted original.price must not replace zero price: {free_discount_chosen:?}"
+        );
         let free_items = json!({
             "items": [{ "name": "Free A", "price": 0 }, { "name": "Free B", "price": 0 }]
         });
