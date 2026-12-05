@@ -1534,11 +1534,6 @@ struct CallRecord<'a> {
     said: unbrowse_learn::health::Said,
 }
 
-#[cfg(test)]
-fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>, said: unbrowse_learn::health::Said) {
-    record_call(CallRecord { route, socket_before, ok, counts_as_failure: !ok, ms, error, fields, chain, said });
-}
-
 fn record_call(rec: CallRecord<'_>) {
     let CallRecord { route, socket_before, ok, counts_as_failure, ms, error, fields, chain, said } = rec;
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
@@ -1578,9 +1573,7 @@ fn record_call(rec: CallRecord<'_>) {
             }
         }
     });
-    if recovered_auto_delisted {
-        crate::autolist::wake();
-    }
+    crate::autolist::note_recovered(recovered_auto_delisted);
     if let (true, Ok(Some(r))) = (ok && !browser_shut(), &kept) {
         crate::learn::try_the_page_again(r);
     }
@@ -2185,6 +2178,10 @@ pub(crate) fn test_site(pages: Vec<(&'static str, u16, &'static str, String)>) -
 
 #[cfg(test)]
 mod tests {
+    fn record(route: &crate::store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>, said: unbrowse_learn::health::Said) {
+        super::record_call(super::CallRecord { route, socket_before, ok, counts_as_failure: !ok, ms, error, fields, chain, said });
+    }
+
     #[test]
     fn a_call_for_an_ask_that_said_browser_never_opens_no_browser() {
         crate::browsers::for_this_test(Some("/bin/true".to_string()));

@@ -406,6 +406,13 @@ pub fn wake() {
     WAKE.notify_one();
 }
 
+/// Wakes background backfill when a route previously auto-delisted for failure passes again.
+pub(crate) fn note_recovered(recovered: bool) {
+    if recovered {
+        wake();
+    }
+}
+
 /// What the owner is shown: the mode, today's count against the cap, what stops listing now, and each route's
 /// standing.
 #[derive(Serialize)]
@@ -584,6 +591,19 @@ pub(crate) fn auto_delist_reason(route: &Route, res: &crate::run::CallResult) ->
         return Some(res.error.clone().unwrap_or_else(|| "the last call failed".into()));
     }
     res.learned_again.as_ref().map(|a| format!("the site drifted and the route was learned again as {a}"))
+}
+
+/// Spawns background automatic delisting for one of this node's own live listed routes when `auto_delist_reason` fires.
+/// Shared by both agent (`api/call.rs`) and owner (`main.rs::call_route`) call paths.
+pub(crate) fn spawn_delist_failed(node: &std::sync::Arc<Node>, route: &Route, res: &crate::run::CallResult) -> bool {
+    let Some(why) = auto_delist_reason(route, res) else {
+        return false;
+    };
+    let (node, id) = (node.clone(), route.id.clone());
+    tokio::spawn(async move {
+        let _ = delist_failed(&node, id, Some(why)).await;
+    });
+    true
 }
 
 /// The node's own live listings whose last real call failed (`consecutive_failures > 0`), each with the error
@@ -1239,6 +1259,29 @@ mod tests {
         live.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
         store::save_route(&live).unwrap();
         clear_failure_withdrawal_told("live-fail");
+        let ok_res = crate::run::CallResult {
+            ok: true,
+            ms: 10,
+            data: None,
+            error: None,
+            possible_commit: false,
+            retry: None,
+            truncated: None,
+            refused: None,
+            variant: None,
+            fields: None,
+            more: None,
+            browser: false,
+            fell_back: Vec::new(),
+            unheld: None,
+            learned_again: None,
+            records: None,
+            whole: None,
+        };
+        assert!(!spawn_delist_failed(&node, &live, &ok_res), "passing call never spawns delist");
+        let fail_res = crate::run::CallResult { ok: false, error: Some("HTTP 500".into()), ..ok_res };
+        assert!(spawn_delist_failed(&node, &live, &fail_res), "failing own live route spawns background delist");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let _ = delist_failed(&node, "live-fail".into(), Some("HTTP 500".into())).await;
         let updated = store::load_route("live-fail").unwrap();
         assert!(updated.stats.consecutive_failures >= 1);
@@ -1453,6 +1496,145 @@ mod tests {
         // Delisting is its own signed withdrawal (R2.16).
         assert_eq!(delist_all(&node).await.unwrap().len(), 3);
         assert!(plan(&store::load_routes(), &store::load_settings(), SIGNED_IN).0 == ["light"], "only the one never listed waits");
+        *STATE.locked() = State::default();
+    }
+
+    /// End-to-end on-chain lifecycle (`decide.delist-on-failure-and-backfill-listing`):
+    /// 1. Pre-network routes stay local while off-network, then backfill & free-list on a $0 wallet as soon as
+    ///    `accept_terms(false)` turns the network on (no 24h preview stall, and manual `list_route` works too).
+    /// 2. Funding (`faucet` + `deposit`) launches and stakes coins for the already-live uncoined listings.
+    /// 3. A real call failure auto-delists locally and on-chain (`spawn_delist_failed` and `withdraw_failed` safety net)
+    ///    while keeping its route coin `trading` (`coin.no-expiry`) and holding standing at `Waiting::Failed`.
+    /// 4. Manual `delist_route` keeps `Waiting::OptedOut`, while an auto-delisted route re-lists automatically once a
+    ///    passing call clears `consecutive_failures`.
+    /// `cargo test -p unbrowse-node-app pre_network_backfill_funding_coin_launch_failure_auto_delist_and_recovery_on_a_local_chain -- --ignored` (needs Anvil).
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn pre_network_backfill_funding_coin_launch_failure_auto_delist_and_recovery_on_a_local_chain() {
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("autolist-delist-backfill");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let node = crate::testchain::node("autolist-delist-backfill");
+        node.chain.start().await.expect("the devnet");
+        *STATE.locked() = State::default();
+        store::save_settings(&Settings { share_routes: ShareMode::Used, peer_network: false, share_previewed: false, terms_accepted: None, ..Settings::default() }).unwrap();
+
+        // Routes learned while off the network (`local: Some(true)`).
+        for (id, passed, days) in [("pre-net", 9, 3), ("manual", 7, 2), ("direct", 1, 1)] {
+            store::save_route(&Route { local: Some(true), ..route(id, &format!("{id}.example"), passed, days) }).unwrap();
+        }
+        assert!(tick(&node).await.is_empty(), "off the network: nothing lists");
+        let standing_of = |id: &str| view().routes.into_iter().find(|r| r.id == id).unwrap().standing;
+        assert_eq!(standing_of("pre-net"), Waiting::Local { signed_in: false });
+        assert_eq!(standing_of("manual"), Waiting::Local { signed_in: false });
+
+        // Accepting terms with keep_off=false skips the 24h preview stall and backfills pre-network routes on a $0 wallet.
+        let s = crate::accept_terms(false).unwrap();
+        assert!(s.share_previewed, "explicit network enable approves preview immediately");
+        assert_eq!(tick(&node).await, ["pre-net", "manual"], "pre-network routes backfill automatically without preview stall");
+        let listed_direct = crate::list_route(&node, "direct".into()).await.expect("manual list_route works for pre-network routes once online");
+        assert!(listed_direct.listing.as_ref().is_some_and(|l| l.live));
+        for id in ["pre-net", "manual", "direct"] {
+            assert!(store::load_route(id).unwrap().listing.as_ref().is_some_and(|l| l.live), "{id} live locally");
+        }
+        let before_fund = crate::chain::coins::holdings(&node.chain, node.key().unwrap()).await.unwrap();
+        assert!(before_fund.coins.is_empty(), "$0 wallet free-lists without launching coins yet");
+
+        let entry_id_of = |id: &str| {
+            store::load_route(id)
+                .unwrap()
+                .listing
+                .unwrap()
+                .entry_id
+                .parse::<alloy::primitives::FixedBytes<32>>()
+                .unwrap()
+        };
+
+        // Funding the wallet wakes backfill, credits rooted entries on-chain, and launches + stakes coins for them.
+        crate::faucet(&node, 5000.0).await.expect("faucet funds devnet wallet");
+        crate::deposit(&node, 1.0).await.expect("deposit funds settlement");
+        let launched = crate::chain::coins::launch_listed(&node.chain, node.key().unwrap()).await.expect("launch_listed");
+        assert!(!launched.is_empty(), "funding launches coins for already-live listings");
+        for id in ["pre-net", "manual", "direct"] {
+            assert!(
+                crate::chain::entry_by_hash(&node.chain, entry_id_of(id)).await.unwrap().is_some_and(|(_, e)| e.live),
+                "{id} live on-chain"
+            );
+        }
+        let after_fund = crate::chain::coins::holdings(&node.chain, node.key().unwrap()).await.unwrap();
+        for id in ["pre-net", "manual"] {
+            let h = after_fund.coins.iter().find(|c| c.route_id.as_deref() == Some(id)).expect("coin holding for live listing");
+            assert_eq!(h.state, "trading", "{id} coin launched into trading");
+            assert!(!h.lots.is_empty(), "{id} launch coins staked");
+        }
+
+        // Real call failure on `pre-net` auto-delists locally and on-chain while leaving its route coin trading (`coin.no-expiry`).
+        let pre_live = store::load_route("pre-net").unwrap();
+        let failed = crate::run::CallResult {
+            ok: false,
+            ms: 25,
+            data: None,
+            error: Some("HTTP 500 upstream broken".into()),
+            possible_commit: false,
+            retry: None,
+            truncated: None,
+            refused: None,
+            variant: None,
+            fields: None,
+            more: None,
+            browser: false,
+            fell_back: Vec::new(),
+            unheld: None,
+            learned_again: None,
+            records: None,
+            whole: None,
+        };
+        assert!(spawn_delist_failed(&node, &pre_live, &failed));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while store::load_route("pre-net").unwrap().listing.as_ref().is_some_and(|l| l.live) {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for background auto-delist");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let pre_after = store::load_route("pre-net").unwrap();
+        assert!(!pre_after.listing.as_ref().unwrap().live, "auto-delisted locally");
+        assert!(pre_after.auto_delisted_failure, "marked auto_delisted_failure");
+        assert_eq!(pre_after.share, None, "owner share preference preserved");
+        assert!(pre_after.stats.consecutive_failures >= 1);
+        assert!(!crate::share::listed_today(&pre_after), "stopped serving immediately");
+        assert!(!crate::chain::entry_by_hash(&node.chain, entry_id_of("pre-net")).await.unwrap().unwrap().1.live, "auto-delisted on-chain");
+        assert!(matches!(standing_of("pre-net"), Waiting::Failed { .. }), "standing shows Failed: {:?}", standing_of("pre-net"));
+        let coin_after = crate::chain::coins::holdings(&node.chain, node.key().unwrap()).await.unwrap();
+        let pre_coin = coin_after.coins.iter().find(|c| c.route_id.as_deref() == Some("pre-net")).unwrap();
+        assert_eq!(pre_coin.state, "trading", "route coin stays trading after delist (coin.no-expiry)");
+
+        // Safety-net pass (`withdraw_failed` inside `tick`) also delists a live route marked failing without spawn.
+        store::update_route("direct", |r| {
+            r.stats.consecutive_failures = 1;
+            r.stats.last_error = Some("HTTP 503".into());
+        })
+        .unwrap();
+        assert!(tick(&node).await.is_empty(), "neither pre-net nor direct re-lists while failing");
+        assert!(!store::load_route("direct").unwrap().listing.as_ref().unwrap().live, "withdraw_failed delisted direct locally");
+        assert!(!crate::chain::entry_by_hash(&node.chain, entry_id_of("direct")).await.unwrap().unwrap().1.live, "withdraw_failed delisted direct on-chain");
+
+        // Manual delist on `manual` sets OptedOut and never auto-relists.
+        crate::delist_route(&node, "manual".into()).await.unwrap();
+        let man_after = store::load_route("manual").unwrap();
+        assert_eq!(man_after.share, Some(false));
+        assert!(!man_after.auto_delisted_failure);
+        assert_eq!(standing_of("manual"), Waiting::OptedOut);
+        assert!(!crate::chain::entry_by_hash(&node.chain, entry_id_of("manual")).await.unwrap().unwrap().1.live);
+
+        // Passing call on `pre-net` clears consecutive_failures and restores auto-relist eligibility (while manual stays OptedOut).
+        store::update_route("pre-net", |r| r.stats.passed_at(store::now())).unwrap();
+        assert_eq!(standing_of("pre-net"), Waiting::Queued);
+        assert_eq!(tick(&node).await, ["pre-net"], "recovered route auto-relists while manual stays OptedOut and direct stays Failed");
+        let pre_relisted = store::load_route("pre-net").unwrap();
+        assert!(pre_relisted.listing.as_ref().unwrap().live, "re-listed locally");
+        assert!(!pre_relisted.auto_delisted_failure, "flag cleared once re-listed");
+        assert!(crate::chain::entry_by_hash(&node.chain, entry_id_of("pre-net")).await.unwrap().unwrap().1.live, "re-listed on-chain");
+        assert_eq!(standing_of("manual"), Waiting::OptedOut);
+        assert!(matches!(standing_of("direct"), Waiting::Failed { .. }));
         *STATE.locked() = State::default();
     }
 }

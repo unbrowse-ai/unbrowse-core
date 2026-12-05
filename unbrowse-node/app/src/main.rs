@@ -715,11 +715,8 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
                 Some(why) => node.share.rest(&f.content_id, why),
                 None => {}
             }
-        } else if let Some(why) = autolist::auto_delist_reason(&kept, res) {
-            let (node, id) = (node.clone(), kept.id.clone());
-            tokio::spawn(async move {
-                let _ = autolist::delist_failed(&node, id, Some(why)).await;
-            });
+        } else {
+            autolist::spawn_delist_failed(node, &kept, res);
         }
     }
     node.events.emit("activity", ());
@@ -5519,6 +5516,83 @@ mod tests {
         apply_delist_mark(&mut auto_opted_out, false, "0xauto2".into());
         assert_eq!(auto_opted_out.share, Some(false));
         assert!(!auto_opted_out.auto_delisted_failure, "explicit owner opt-out is never overwritten");
+    }
+
+    #[test]
+    fn save_settings_accept_terms_and_cli_enable_approve_preview_and_wake_backfill() {
+        let _home = store::scratch_home("settings-backfill-wake");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let drain_wake = || {
+            let _ = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_millis(1), autolist::WAKE.notified()).await });
+        };
+        let assert_woke = |why: &str| {
+            assert!(
+                rt.block_on(async { tokio::time::timeout(std::time::Duration::from_millis(20), autolist::WAKE.notified()).await }).is_ok(),
+                "{why}: expected autolist::WAKE permit"
+            );
+        };
+
+        // Keeping off the network does not approve preview or wake backfill.
+        drain_wake();
+        let off = accept_terms(true).unwrap();
+        assert!(!off.share_previewed);
+
+        // Turning network on via accept_terms(false) approves preview and wakes backfill immediately.
+        let on = accept_terms(false).unwrap();
+        assert!(on.share_previewed);
+        assert_woke("accept_terms(false)");
+
+        // Turning sharing Off -> Used and Used -> All approves preview and wakes backfill.
+        let mut s = store::load_settings();
+        s.share_routes = store::ShareMode::Off;
+        s.share_previewed = false;
+        store::save_settings(&s).unwrap();
+        drain_wake();
+        let used = save_settings(store::Settings { share_routes: store::ShareMode::Used, ..s.clone() }).unwrap();
+        assert!(used.share_previewed);
+        assert_woke("save_settings Off -> Used");
+
+        let all = save_settings(store::Settings { share_routes: store::ShareMode::All, ..used.clone() }).unwrap();
+        assert_woke("save_settings Used -> All");
+
+        // Enabling peer_network from false -> true (with terms accepted) approves preview and wakes backfill.
+        let mut kept_off = store::Settings { peer_network: false, share_previewed: false, ..all.clone() };
+        store::save_settings(&kept_off).unwrap();
+        drain_wake();
+        kept_off.peer_network = true;
+        let rejoined = save_settings(kept_off).unwrap();
+        assert!(rejoined.share_previewed);
+        assert_woke("save_settings peer_network false -> true");
+
+        // Raising coin_dev_buy_bps, changing budget/cap, or removing an excluded host wakes backfill.
+        let mut more_bps = rejoined.clone();
+        more_bps.coin_dev_buy_bps = more_bps.coin_dev_buy_bps.saturating_add(100);
+        let more_bps = save_settings(more_bps).unwrap();
+        assert_woke("save_settings coin_dev_buy_bps increased");
+
+        let mut with_excl = more_bps.clone();
+        with_excl.excluded = vec!["shop.example".into()];
+        store::save_settings(&with_excl).unwrap();
+        drain_wake();
+        with_excl.excluded.clear();
+        save_settings(with_excl).unwrap();
+        assert_woke("save_settings excluded host removed");
+
+        // CLI `network on` and `share used|all` also approve preview immediately.
+        let args = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut cli_s = store::load_settings();
+        cli_s.peer_network = false;
+        cli_s.share_previewed = false;
+        store::save_settings(&cli_s).unwrap();
+        assert_eq!(network_cli(&args(&["on"])), 0);
+        assert!(store::load_settings().share_previewed, "network_cli on approves preview");
+
+        let mut cli_share = store::load_settings();
+        cli_share.share_routes = store::ShareMode::Off;
+        cli_share.share_previewed = false;
+        store::save_settings(&cli_share).unwrap();
+        assert_eq!(share_cli(&args(&["used"])), 0);
+        assert!(store::load_settings().share_previewed, "share_cli used approves preview");
     }
 
     /// The owner's folder takes over the Keychain's root key, so a dev build keeps the owner's identity; a scratch
