@@ -53,7 +53,7 @@ env:
 jobs:
   scope:
     name: What this change reaches (agent checks)
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/'))
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
@@ -89,7 +89,7 @@ jobs:
   place:
     name: Where the agent jobs run
     needs: scope
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true'))
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
@@ -126,7 +126,7 @@ jobs:
   # request that breaks them never reaches the credential here (its change to the test is in the diff for review).
   security:
     name: Workflow security test
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/'))
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 10
     permissions:
@@ -143,7 +143,7 @@ jobs:
   build:
     name: Build the node once
     needs: scope
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true'))
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
     timeout-minutes: 45
     permissions:
@@ -229,7 +229,7 @@ jobs:
   qa:
     name: Claude QA (${{ matrix.shard }})
     needs: [scope, place, security, build]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true'))
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     environment: pr-agent-checks
     strategy:
       fail-fast: false
@@ -475,7 +475,7 @@ jobs:
   skills:
     name: Skill triggers
     needs: [scope, place, security]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true'))
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true')
     environment: pr-agent-checks
     runs-on: ${{ fromJSON(needs.place.outputs.skills) }}
     timeout-minutes: 25
@@ -583,7 +583,7 @@ jobs:
   slice:
     name: Gate bank (slice)
     needs: [scope, place, security, build]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') && needs.place.outputs.slice != '')
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && ((needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') && needs.place.outputs.slice != '')
     environment: pr-agent-checks
     runs-on: ${{ fromJSON(needs.place.outputs.slice) }}
     timeout-minutes: 60
@@ -783,7 +783,7 @@ jobs:
   report:
     name: QA report
     needs: [scope, qa]
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (!startsWith(github.head_ref, 'revert/') && always() && needs.qa.result != 'skipped')
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && (always() && needs.qa.result != 'skipped')
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 15
     permissions:
@@ -856,7 +856,7 @@ jobs:
   verdict:
     name: PR agent checks
     needs: [scope, place, security, build, qa, skills, slice, report]
-    if: always() && !(github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'revert/'))
+    if: always()
     # It runs for a fork's pull request too (to be red), so it runs on a hosted machine, never one of Lewis's (UNB-166).
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5

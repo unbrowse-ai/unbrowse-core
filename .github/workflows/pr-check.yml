@@ -34,7 +34,6 @@ permissions: {}
 jobs:
   scope:
     name: What this change reaches (PR check)
-    if: ${{ !startsWith(github.head_ref, 'revert/') }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
@@ -64,7 +63,7 @@ jobs:
   check:
     name: MCP check (no model)
     needs: scope
-    if: ${{ !cancelled() && !startsWith(github.head_ref, 'revert/') && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.qa == 'true') }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
     timeout-minutes: 45
     permissions:
@@ -280,7 +279,6 @@ jobs:
   # Journey coverage, as qa.yml's `coverage` job runs it: no model, no build, no secret.
   coverage:
     name: Journey coverage
-    if: ${{ !startsWith(github.head_ref, 'revert/') }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions:
@@ -302,7 +300,7 @@ jobs:
   verdict:
     name: PR check (no credential)
     needs: [scope, check, coverage]
-    if: ${{ always() && !startsWith(github.head_ref, 'revert/') }}
+    if: always()
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 5
     permissions: {}

@@ -37,7 +37,7 @@ jobs:
       contents: read
       pull-requests: read
     name: What this change reaches
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     outputs:
       engine: ${{ steps.scope.outputs.engine }}
@@ -86,7 +86,7 @@ jobs:
     # promotion-gate.yml ran six of the same files by name (UNB-166). release.yml holds the signing keys and has no
     # trigger a pull request can fire, so no pull request's code ever runs in it.
     name: Workflow and script checks
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,7 +145,7 @@ jobs:
     name: SDK (TypeScript)
     # coverage.yml's sdk-typescript runs the same suite on pushes to non-main branches and PRs into staging/main/release/*;
     # skip here to avoid a duplicate VM (same pattern as `engine` below).
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && !((github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'pull_request' && (github.base_ref == 'staging' || github.base_ref == 'main' || startsWith(github.base_ref, 'release/'))))) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && !((github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'pull_request' && (github.base_ref == 'staging' || github.base_ref == 'main' || startsWith(github.base_ref, 'release/')))) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     defaults:
       run:
@@ -177,7 +177,7 @@ jobs:
     permissions:
       contents: read
     name: Short checks
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     timeout-minutes: 20
     steps:
@@ -262,7 +262,7 @@ jobs:
     permissions:
       contents: read
     name: SDK (Python 3.9 & 3.13)
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     defaults:
       run:
@@ -302,7 +302,7 @@ jobs:
     # pull request into staging, a release branch or main, and fail when one fails: there this job is left out, so the
     # tests run once (UNB-166). It runs for what coverage.yml doesn't see: a push to main, a manual run, and a pull
     # request into any other branch.
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true') && !((github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'pull_request' && (github.base_ref == 'staging' || github.base_ref == 'main' || startsWith(github.base_ref, 'release/'))))) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.engine == 'true') && !((github.event_name == 'push' && github.ref != 'refs/heads/main') || (github.event_name == 'pull_request' && (github.base_ref == 'staging' || github.base_ref == 'main' || startsWith(github.base_ref, 'release/'))))) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     # One part since the fork's module became a subset of the CLI's own run (#773): the second half ran
     # `cargo test -- "unbrowse::"`, tests the step "Test the CLI" already runs. The matrix stays for the check's name.
@@ -403,7 +403,7 @@ jobs:
       contents: read
     name: Node
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
     defaults:
       run:
@@ -497,7 +497,7 @@ jobs:
       contents: read
     name: Node lint (clippy)
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.node == 'true')) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_LARGE) || '"boat-large"') }}
     timeout-minutes: 30
     defaults:
@@ -564,7 +564,7 @@ jobs:
       actions: write
     name: Lint fixed on the branch
     needs: lint
-    if: ${{ always() && needs.lint.result == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'revert/') }}
+    if: ${{ always() && needs.lint.result == 'failure' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_SMALL) || '"boat-small"') }}
     timeout-minutes: 10
     steps:
@@ -611,7 +611,7 @@ jobs:
     needs: scope
     # With no limit, a step that never returns held a machine for 6 hours (staging push of 72a44a5b, 22 Nov 2026).
     timeout-minutes: 45
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.elsewhere == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.elsewhere == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -687,7 +687,7 @@ jobs:
       contents: read
     name: Window (nanoui)
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.window == 'true')) }}
     runs-on: ${{ fromJSON((github.repository == 'unbrowse-ai/unbrowse-core' && vars.CI_LINUX_MEDIUM) || '"boat"') }}
     defaults:
       run:

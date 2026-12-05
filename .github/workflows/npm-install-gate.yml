@@ -21,7 +21,7 @@ permissions: {}
 jobs:
   npm-install:
     name: npm install (${{ matrix.platform }})
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/')) }}
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     permissions:
       contents: read
     strategy:
