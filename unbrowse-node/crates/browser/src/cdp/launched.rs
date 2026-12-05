@@ -178,7 +178,7 @@ fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bo
         if matched {
             return true;
         }
-        start = at + 1;
+        start = at + hay[at..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -444,6 +444,14 @@ mod every_system_tests {
             "/Users/alice/Application Support/try-1",
             false
         ));
+        assert!(
+            !command_line_names_profile(
+                "chrome --user-data-dir=étoile-10 --user-data-dir=étoile-2",
+                "étoile-1",
+                false
+            ),
+            "non-ASCII prefix mismatch must advance cleanly along UTF-8 char boundaries"
+        );
     }
 
     /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-379): closing launched browsers on Windows must
