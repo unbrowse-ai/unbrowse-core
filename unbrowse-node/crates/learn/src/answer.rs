@@ -866,14 +866,24 @@ fn is_login_path(raw: &str) -> bool {
     })
 }
 
+fn element_is_hidden(el: scraper::ElementRef<'_>) -> bool {
+    el.value().attr("hidden").is_some()
+        || el.value().attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || el.value().attr("class").is_some_and(|c| c.split_whitespace().any(|w| w.eq_ignore_ascii_case("hidden") || w.to_ascii_lowercase().contains("modal")))
+        || el.value().attr("style").is_some_and(|s| {
+            let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+            compact.contains("display:none") || compact.contains("visibility:hidden")
+        })
+}
+
 fn form_sign_in_info(doc: &scraper::Html) -> Vec<(bool, bool)> {
     let form_sel = scraper::Selector::parse("form").expect("static selector");
     doc.select(&form_sel)
         .map(|form| {
             let is_login = form.value().attr("action").is_some_and(is_login_path);
-            let hidden = form.value().attr("hidden").is_some()
-                || form.value().attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true"))
-                || form.value().attr("class").is_some_and(|c| c.split_whitespace().any(|w| w.eq_ignore_ascii_case("hidden") || w.to_ascii_lowercase().contains("modal")));
+            let hidden = std::iter::once(form)
+                .chain(form.ancestors().filter_map(scraper::ElementRef::wrap))
+                .any(element_is_hidden);
             (is_login, !hidden)
         })
         .collect()
@@ -1462,6 +1472,13 @@ mod tests {
         cta_only.response_mime = "text/html".into();
         assert!(is_sign_in_wall(&cta_only), "heading + sign-in CTA link is a sign-in wall");
         assert!(!is_sign_in_wall(&ex("GET", "https://api.example/data", 200, r#"{"ok":true}"#)), "non-HTML is not a sign-in wall");
+        let hidden_oauth_article = r#"<!doctype html><html><head><title>Quick Note | Blog</title></head><body>
+            <div hidden><form action="/oauth/callback" method="post"><button>Sign in</button></form></div>
+            <main><article><h1>Quick Note</h1><p>Short readable public article.</p></article></main>
+        </body></html>"#;
+        let mut hidden_oauth = ex("GET", "https://blog.example/note", 200, hidden_oauth_article);
+        hidden_oauth.response_mime = "text/html".into();
+        assert!(!is_sign_in_wall(&hidden_oauth), "hidden wrapper around an OAuth form must not make a public page look like a sign-in wall");
     }
 
     /// A feed served as one line of XML reads as its items, each by its children's texts: RSS's items, Atom's entries

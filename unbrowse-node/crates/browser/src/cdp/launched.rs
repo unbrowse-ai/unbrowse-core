@@ -131,18 +131,35 @@ pub fn reap_left_by_the_dead(dir: &Path) -> usize {
     reaped
 }
 
-/// Whether a process command line names `profile`, ignoring Windows `\\?\` verbatim prefixes and, on Windows,
-/// ASCII letter case.
+/// Whether a process command line names `profile` as a complete path token (not a prefix of a sibling directory like
+/// `try-1` matching `try-10`), ignoring Windows `\\?\` verbatim prefixes and, on Windows, ASCII letter case.
 fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bool) -> bool {
-    let needle = profile.strip_prefix(r"\\?\").unwrap_or(profile);
+    let needle = profile.strip_prefix(r"\\?\").unwrap_or(profile).trim_end_matches(['\\', '/']);
     if needle.is_empty() {
         return false;
     }
-    if case_insensitive {
-        cmdline.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+    let (hay, pat): (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) = if case_insensitive {
+        (cmdline.to_ascii_lowercase().into(), needle.to_ascii_lowercase().into())
     } else {
-        cmdline.contains(needle)
+        (cmdline.into(), needle.into())
+    };
+    let bytes = hay.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = hay[start..].find(pat.as_ref()) {
+        let at = start + rel;
+        let end = at + pat.len();
+        let before_ok = at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b'=' | b'"' | b'\'');
+        let after_ok = match bytes.get(end).copied() {
+            None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'') => true,
+            Some(b'\\' | b'/') => matches!(bytes.get(end + 1).copied(), None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'')),
+            _ => false,
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + 1;
     }
+    false
 }
 
 /// Whether the process at `pid` is still the browser launched in `profile`: its command line names it.
@@ -192,14 +209,15 @@ pub(super) fn kill_group(pid: u32) {
     if pid > 0 {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
+        let killed = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
-        if crate::process::alive(pid) {
+            .status()
+            .is_ok_and(|s| s.success());
+        if !killed && crate::process::alive(pid) {
             use windows_sys::Win32::Foundation::CloseHandle;
             use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
             // SAFETY: handle opened for termination only and closed before returning.
@@ -374,6 +392,19 @@ mod every_system_tests {
         ));
         assert!(command_line_names_profile("chrome --user-data-dir=/tmp/profile-1", "/tmp/profile-1", false));
         assert!(!command_line_names_profile("chrome --user-data-dir=/tmp/Profile-1", "/tmp/profile-1", false));
+        assert!(
+            !command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=C:\profiles\try-10"#,
+                r"C:\profiles\try-1",
+                true
+            ),
+            "prefix of a sibling profile directory must not match"
+        );
+        assert!(command_line_names_profile(
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="C:\profiles\try-1""#,
+            r"C:\profiles\try-1",
+            true
+        ));
     }
 
     /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-379): closing launched browsers on Windows must
