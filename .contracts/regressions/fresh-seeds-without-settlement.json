@@ -1,0 +1,21 @@
+{
+  "claim": "Fresh seeds passes on a tree without unbrowse-settlement: every step that runs in it or reads the contracts waits on a check that the folder is there",
+  "test": [
+    "python3",
+    ".contracts/regressions/fresh_seeds_without_settlement.py"
+  ],
+  "inputs": [
+    ".github/workflows/fresh-seeds.yml"
+  ],
+  "role": "source",
+  "against": "25bc90e1",
+  "verifier_inputs": [
+    ".contracts/regressions/fresh_seeds_without_settlement.py"
+  ],
+  "qualified": {
+    "at": "2026-12-05T03:47:29.736104+00:00",
+    "by": "control",
+    "control": "git show origin/staging:.github/workflows/fresh-seeds.yml > .github/workflows/fresh-seeds.yml",
+    "exit": 1
+  }
+}

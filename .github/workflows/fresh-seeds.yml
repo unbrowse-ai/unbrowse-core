@@ -40,24 +40,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Staging carries no contracts since #1107 scrubbed them (coverage.yml's settlement job reads the same way): with
+      # no unbrowse-settlement there is nothing to seed, and the night passes rather than failing to start bash there.
+      - name: Check settlement directory
+        id: present
+        working-directory: ${{ github.workspace }}
+        run: |
+          ok=$([ -d unbrowse-settlement ] && echo true || echo false)
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          [ "$ok" = true ] || echo "### Fresh seed: no unbrowse-settlement in this tree, nothing to seed" >> "$GITHUB_STEP_SUMMARY"
       - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
+        if: steps.present.outputs.ok == 'true'
         with:
           version: ${{ env.FOUNDRY_VERSION }}
       # The build ci.yml's settlement job kept for exactly these files, if it has one: the tests then compile nothing.
       - name: Key of the files forge reads
         id: forge-key
+        if: steps.present.outputs.ok == 'true'
         working-directory: .
         run: |
           key=$(git ls-tree -r HEAD unbrowse-settlement/foundry.toml unbrowse-settlement/src unbrowse-settlement/test \
             unbrowse-settlement/script unbrowse-settlement/lib | sha256sum | cut -c1-64)
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.present.outputs.ok == 'true'
         with:
           path: |
             unbrowse-settlement/out
             unbrowse-settlement/cache
           key: forge-${{ runner.os }}-${{ env.FOUNDRY_VERSION }}-${{ steps.forge-key.outputs.key }}
       - name: forge test, with a seed drawn now
+        if: steps.present.outputs.ok == 'true'
         run: |
           seed=0x$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
           echo "fuzz seed: $seed"
