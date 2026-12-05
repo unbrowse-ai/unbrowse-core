@@ -16,7 +16,12 @@ cargo test --locked --manifest-path "$ROOT/unbrowse-node/Cargo.toml" -p unbrowse
 (cd "$ROOT/unbrowse-sdk/python" && python3 -m unittest tests.test_cli_main.Cli.test_help_all_prints_usage_and_returns_0)
 (cd "$ROOT/unbrowse-sdk/typescript" && npm run build && node --test test/cli-run.test.mjs test/cli-skill.test.mjs test/npm-install.test.mjs)
 python3 "$ROOT/.contracts/regressions/simple-mode-core.py"
-ZIG_BIN="$(command -v zig || ([ -x "$HOME/.local/zig/zig" ] && echo "$HOME/.local/zig/zig") || true)"
+ZIG_BIN=""
+if command -v zig >/dev/null 2>&1; then
+  ZIG_BIN="$(command -v zig)"
+elif [ -x "$HOME/.local/zig/zig" ]; then
+  ZIG_BIN="$HOME/.local/zig/zig"
+fi
 if [ -n "$ZIG_BIN" ]; then
   (cd "$ROOT/unbrowse-node/window" && "$ZIG_BIN" build test)
 fi
