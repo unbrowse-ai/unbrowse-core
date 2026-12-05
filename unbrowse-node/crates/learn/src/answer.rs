@@ -792,10 +792,105 @@ pub fn not_an_answer_for(step: Judged, asked: &url::Url, got: &Exchange) -> Opti
     None
 }
 
-/// Whether a read landed on another page than the one asked, and that page asks for an existing password.
+/// Whether a read landed on another page than the one asked, and that page asks for sign-in (an existing password,
+/// or a sign-in / OAuth login wall).
 pub fn sent_to_sign_in(asked: &url::Url, got: &Exchange) -> bool {
     let moved = asked.host_str() != got.url.host_str() || asked.path().trim_end_matches('/') != got.url.path().trim_end_matches('/');
-    moved && password_input_matches(got, |input| !creates_a_password(input))
+    moved && (password_input_matches(got, |input| !creates_a_password(input)) || is_sign_in_wall(got))
+}
+
+/// Whether an HTML response is a sign-in wall page (including OAuth / SSO / email-first login walls that carry no
+/// `<input type="password">`): its own `<title>` or primary `<h1>` announces signing in / logging in alongside a
+/// sign-in action on the page, or it is a short dedicated screen whose only forms submit to a sign-in endpoint.
+pub fn is_sign_in_wall(got: &Exchange) -> bool {
+    let Some(body) = got.response_body.as_deref().filter(|b| crate::page::is_html(b)) else {
+        return false;
+    };
+    let doc = scraper::Html::parse_document(body);
+    let forms = form_sign_in_info(&doc);
+    let has_sign_in_form = forms.iter().any(|(is_login, _)| *is_login);
+    let password_sel = scraper::Selector::parse("input[type=password i]").expect("static selector");
+    let has_password = doc.select(&password_sel).any(|input| !creates_a_password(input));
+    if has_sign_in_heading(&doc) && (has_sign_in_form || has_password || has_sign_in_cta(&doc)) {
+        return true;
+    }
+    if !forms.is_empty() && forms.iter().all(|(is_login, _)| *is_login) && forms.iter().any(|(_, visible)| *visible) {
+        let read = crate::page::read(body, &got.url);
+        if read["text"].as_str().is_some_and(|t| t.chars().count() < 1500) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_sign_in_heading(doc: &scraper::Html) -> bool {
+    let sel = scraper::Selector::parse("title, h1").expect("static selector");
+    doc.select(&sel).any(|el| is_sign_in_phrase(&el.text().collect::<String>()))
+}
+
+fn is_sign_in_phrase(raw: &str) -> bool {
+    let norm = raw.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    norm.split([':', '|', '·', '—', '–'])
+        .flat_map(|s| s.split(" - "))
+        .flat_map(|s| s.split(" / "))
+        .map(str::trim)
+        .any(|seg| {
+            let count = seg.split_whitespace().count();
+            if count == 0 || count > 7 {
+                return false;
+            }
+            if matches!(
+                seg,
+                "sign in" | "sign-in" | "signin" | "log in" | "log-in" | "login"
+                | "member login" | "member sign in" | "user login" | "account login" | "account sign in"
+            ) {
+                return true;
+            }
+            let rest = seg
+                .strip_prefix("sign in ")
+                .or_else(|| seg.strip_prefix("sign-in "))
+                .or_else(|| seg.strip_prefix("signin "))
+                .or_else(|| seg.strip_prefix("log in "))
+                .or_else(|| seg.strip_prefix("log-in "))
+                .or_else(|| seg.strip_prefix("login "));
+            rest.is_some_and(|r| r.starts_with("to ") || r.starts_with("or ") || r.starts_with('/') || r.starts_with('&'))
+        })
+}
+
+fn is_login_path(raw: &str) -> bool {
+    let path = url::Url::parse(raw)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| raw.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase());
+    path.split('/').any(|seg| {
+        matches!(seg, "login" | "login-submit" | "log-in" | "signin" | "sign-in" | "authenticate" | "oauth" | "sso")
+    })
+}
+
+fn form_sign_in_info(doc: &scraper::Html) -> Vec<(bool, bool)> {
+    let form_sel = scraper::Selector::parse("form").expect("static selector");
+    doc.select(&form_sel)
+        .map(|form| {
+            let is_login = form.value().attr("action").is_some_and(is_login_path);
+            let hidden = form.value().attr("hidden").is_some()
+                || form.value().attr("aria-hidden").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                || form.value().attr("class").is_some_and(|c| c.split_whitespace().any(|w| w.eq_ignore_ascii_case("hidden") || w.to_ascii_lowercase().contains("modal")));
+            (is_login, !hidden)
+        })
+        .collect()
+}
+
+fn has_sign_in_cta(doc: &scraper::Html) -> bool {
+    let link_sel = scraper::Selector::parse("a[href]").expect("static selector");
+    if doc.select(&link_sel).any(|a| {
+        a.value().attr("href").is_some_and(is_login_path) && {
+            let text = a.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            text.contains("sign in") || text.contains("log in")
+        }
+    }) {
+        return true;
+    }
+    let email_sel = scraper::Selector::parse("form input[type=email i], form input[autocomplete~=username i]").expect("static selector");
+    doc.select(&email_sel).next().is_some()
 }
 
 fn password_input_matches(got: &Exchange, check: impl FnMut(scraper::ElementRef<'_>) -> bool) -> bool {
@@ -1295,6 +1390,78 @@ mod tests {
         let mut moved = ex("GET", "https://shop.example/new-home", 200, "<html><body><h1>Lamps</h1></body></html>");
         moved.response_mime = "text/html".into();
         assert_eq!(replayed_not_an_answer(&step("GET", 200), &asked, &moved), None, "a page that moved is still the page");
+    }
+
+    /// 5 Dec 2026 benchmark rerun (UNB-382): a jobs search redirected to an OAuth sign-in wall at `/`
+    /// (title "Log In or Sign Up", OAuth login forms and sign-in CTA, no `<input type="password">`)
+    /// passed `sent_to_sign_in` and was kept as an `ok: true` route.
+    #[test]
+    fn an_oauth_sign_in_wall_without_a_password_input_is_never_an_answer() {
+        let asked = url::Url::parse("https://jobs.example/jobs/search/?keywords=data%20scientist&location=Singapore").unwrap();
+        let oauth_wall = r#"<!doctype html><html><head><title>JobsNet: Log In or Sign Up</title></head><body>
+            <nav><a href="https://jobs.example/login?fromSignIn=true">Sign in</a><a href="https://jobs.example/signup">Join now</a></nav>
+            <main>
+                <h1>Welcome to your professional community</h1>
+                <form class="google-auth" action="https://jobs.example/uas/login-submit" method="post">
+                    <input name="loginCsrfParam" value="tok" type="hidden">
+                </form>
+                <a class="sign-in-cta" href="https://jobs.example/login">Sign in with email</a>
+                <section><h2>Find the right job or internship for you</h2>
+                    <a href="https://jobs.example/jobs/engineering-jobs-singapore">Engineering</a>
+                    <a href="https://jobs.example/jobs/finance-jobs-singapore">Finance</a>
+                </section>
+            </main>
+        </body></html>"#;
+        let mut wall = ex("GET", "https://jobs.example/", 200, oauth_wall);
+        wall.response_mime = "text/html".into();
+        assert!(sent_to_sign_in(&asked, &wall), "redirect to OAuth sign-in wall at / must count as sent_to_sign_in");
+        assert!(replayed_not_an_answer(&step("GET", 200), &asked, &wall).is_some(), "replaying into an OAuth sign-in wall must fail");
+
+        // Another passwordless/email-first SSO sign-in wall on a different site.
+        let sso_html = r#"<!doctype html><html><head><title>Sign in - Acme Accounts</title></head><body>
+            <main><h1>Sign in</h1><form action="/auth/signin" method="post"><input type="email" name="email"><button type="submit">Next</button></form></main>
+        </body></html>"#;
+        let mut sso = ex("GET", "https://accounts.acme.example/v3/identifier", 200, sso_html);
+        sso.response_mime = "text/html".into();
+        let asked_acme = url::Url::parse("https://acme.example/workspace/docs").unwrap();
+        assert!(sent_to_sign_in(&asked_acme, &sso), "redirect to email-first SSO sign-in wall must count as sent_to_sign_in");
+
+        // Negative controls: real public content pages that merely carry a header "Sign in" link or One-Tap form must not be misread as sign-in walls.
+        let jobs_page_html = r#"<!doctype html><html><head><title>Data Scientist Jobs in Singapore (4,000+ Open Roles) | JobsNet</title></head><body>
+            <nav><a href="https://jobs.example/login">Sign in</a></nav>
+            <form role="search" action="/jobs/search"><input name="keywords" value="data scientist"></form>
+            <form class="google-auth" action="https://jobs.example/uas/login-submit" method="post"><input type="hidden" name="csrf" value="1"></form>
+            <main><ul><li>Senior Data Scientist - Acme Corp</li><li>Staff Data Scientist - Beta Ltd</li></ul></main>
+        </body></html>"#;
+        let mut real_jobs = ex("GET", "https://jobs.example/jobs/data-scientist-singapore", 200, jobs_page_html);
+        real_jobs.response_mime = "text/html".into();
+        assert!(!sent_to_sign_in(&asked, &real_jobs), "a public jobs page with a One-Tap auth form is not a sign-in wall");
+
+        let article_html = r#"<!doctype html><html><head><title>How to Build an OAuth Login Flow | DevBlog</title></head><body>
+            <nav><a href="/login">Sign in</a></nav>
+            <main><article><h1>How to Build an OAuth Login Flow</h1><p>Modern applications use OAuth 2.0 and PKCE.</p></article></main>
+        </body></html>"#;
+        let mut article = ex("GET", "https://blog.example/posts/oauth-login-flow", 200, article_html);
+        article.response_mime = "text/html".into();
+        assert!(!sent_to_sign_in(&url::Url::parse("https://blog.example/oauth").unwrap(), &article), "an article about login is not a sign-in wall");
+        assert!(!is_sign_in_wall(&article));
+
+        // Short dedicated SSO login screen with generic title (no sign-in heading, only visible login form).
+        let sso_only_html = r#"<!doctype html><html><head><title>Acme Portal</title></head><body><main><form action="/sso/login" method="post"><button type="submit">Continue with SSO</button></form></main></body></html>"#;
+        let mut sso_only = ex("GET", "https://portal.acme.example/", 200, sso_only_html);
+        sso_only.response_mime = "text/html".into();
+        assert!(is_sign_in_wall(&sso_only), "dedicated short SSO login screen is a sign-in wall");
+
+        // Heading with email-only login form (no login action path on form) and CTA link only.
+        let email_only_html = r#"<!doctype html><html><head><title>Log in | Notes</title></head><body><main><form action="/submit"><input type="email" name="email"><button>Continue</button></form></main></body></html>"#;
+        let mut email_only = ex("GET", "https://notes.example/", 200, email_only_html);
+        email_only.response_mime = "text/html".into();
+        assert!(is_sign_in_wall(&email_only), "heading + email form is a sign-in wall");
+        let cta_only_html = r#"<!doctype html><html><head><title>Sign in to Notes</title></head><body><main><a href="/login">Sign in with email</a></main></body></html>"#;
+        let mut cta_only = ex("GET", "https://notes.example/", 200, cta_only_html);
+        cta_only.response_mime = "text/html".into();
+        assert!(is_sign_in_wall(&cta_only), "heading + sign-in CTA link is a sign-in wall");
+        assert!(!is_sign_in_wall(&ex("GET", "https://api.example/data", 200, r#"{"ok":true}"#)), "non-HTML is not a sign-in wall");
     }
 
     /// A feed served as one line of XML reads as its items, each by its children's texts: RSS's items, Atom's entries
