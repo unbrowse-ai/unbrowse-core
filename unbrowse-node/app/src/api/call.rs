@@ -704,6 +704,14 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             report_failed_stake(node, a, &f.entry_id);
         }
     }
+    if let Some(why) = crate::autolist::auto_delist_reason(&route, &r) {
+        // Own live listed route failed a real call or drifted: automatically delist in the background
+        // (`decide.delist-on-failure-and-backfill-listing`).
+        let (node, id) = (node.clone(), route.id.clone());
+        tokio::spawn(async move {
+            let _ = crate::autolist::delist_failed(&node, id, Some(why)).await;
+        });
+    }
     let mut paid = None;
     let mut note = None;
     let mut unbilled = None;

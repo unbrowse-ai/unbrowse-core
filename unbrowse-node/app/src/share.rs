@@ -510,7 +510,11 @@ impl Bodies for Served {
 /// One whose site opted out for Unbrowse in its robots rules, as the node last read them (`optout::known_refusal`,
 /// R4.32), stands no more either: nothing is sent to the chain for it, and the owner is told (`autolist::opted_out`).
 pub fn listed_today(r: &store::Route) -> bool {
-    r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none() && recipe::of_route(r).is_ok() && crate::optout::known_refusal(r).is_none()
+    r.listing.as_ref().is_some_and(|l| l.live)
+        && r.fetched.is_none()
+        && r.stats.consecutive_failures == 0
+        && recipe::of_route(r).is_ok()
+        && crate::optout::known_refusal(r).is_none()
 }
 
 /// Whether this node serves its own listing of `route_id`: only while the route stands as listed ([`listed_today`]). A

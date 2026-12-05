@@ -338,20 +338,26 @@ A release can change the default for fresh installs with `UNBROWSE_SHARE_DEFAULT
 
 A route is listed only when all of these hold (`autolist::plan`, `blocked`):
 
-- the owner has signed in, and the route was learned after (a route learned before stays on the node, `Route::local`),
-  and the owner has let the node share (Share them now in My routes, `share_approve`), or a day has passed since it told
-  them which routes (`share_preview_told`). Reading `share_status` is neither;
-- it has run successfully through this node: a recording that never worked is never published;
+- the node is on the peer network (`decide.delist-on-failure-and-backfill-listing`): routes learned while off the
+  network stay local only while off it and backfill automatically once the owner turns network and sharing on (no
+  24-hour preview stall on explicit enable). Where sharing was already on before an explicit enable, the owner approves
+  once (`share_approve`) or a day passes after `share_preview_told`; reading `share_status` is neither;
+- it has run successfully through this node and its last real call did not fail (`consecutive_failures == 0`): a live
+  listed route that fails a real call (`!ok && !possible_commit`) stops serving immediately, delists automatically
+  on-chain, and stays off until a passing call clears the failure streak (while its launched route coin remains
+  tradable under `coin.no-expiry`);
 - in `used` mode it has earned it, unless the owner shared it by hand;
 - the mode isn't `off`, its own `share` isn't `false`, no host it reaches is excluded, and it isn't one the owner
-  delisted before (a delisted route comes back only when they share it again);
+  manually delisted before (a manually delisted route comes back only when they share it again);
 - it can be shared at all: not another contributor's body, and `of_route` takes its body (a route from the owner's own
   browsing is shared as its recipe, with placeholders);
 - the node can list: its key is unlocked, it is on the peer network, and Settlement is deployed. Money is not required
   to list (`decide.listing-budget-opt-in`): a `$0` wallet (or one whose opt-in `listing_budget_usdc_per_day` is spent)
   skips upfront `Listings.show` / `coin.dev-buy` spend and still lists for free so it earns USDC directly (on a chain
   requiring a one-time ERC-8004 registration, a wallet without an identity yet waits until it has one;
-  [ONBOARDING.md §3](ONBOARDING.md#3-paying-your-own-way)).
+  [ONBOARDING.md §3](ONBOARDING.md#3-paying-your-own-way)). Turning network/sharing on or funding the wallet
+  (`faucet`, `deposit`, `top_up`) wakes the background pass immediately (`autolist::WAKE` / `FUNDED`) to backfill
+  queued listings and launch + stake coins on already-live uncoined listings (`chain::coins::launch_listed`).
 
 Each minute's pass lists at most 2 (`PER_TICK`) and no more than the day's cap leaves; the day's count is kept in
 `~/.unbrowse/autolist.json`, so a restart never resets it, and a listing is counted before its write. A listing that

@@ -630,16 +630,37 @@ fn save_settings(mut settings: store::Settings) -> Result<store::Settings, Strin
         return Err("the network fees the node spends a day is a sum of USDC, zero or more".into());
     }
     store::check_listing_budget(settings.listing_budget_usdc_per_day)?;
+    let turning_on_sharing = (kept.share_routes == store::ShareMode::Off && settings.share_routes != store::ShareMode::Off)
+        || (kept.share_routes == store::ShareMode::Used && settings.share_routes == store::ShareMode::All);
+    let turning_on_network = !kept.peer_network && settings.peer_network && terms::standing(&settings) == terms::Standing::Joins;
+    if (turning_on_sharing || turning_on_network) && settings.share_routes != store::ShareMode::Off {
+        settings.share_previewed = true;
+    }
+    let wake_backfill = turning_on_sharing
+        || turning_on_network
+        || settings.coin_dev_buy_bps > kept.coin_dev_buy_bps
+        || settings.listing_budget_usdc_per_day != kept.listing_budget_usdc_per_day
+        || settings.list_per_day != kept.list_per_day
+        || settings.excluded.len() < kept.excluded.len();
     store::save_settings(&settings)?;
     unbrowse_learn::egress::allow_private(settings.private_network);
+    if wake_backfill {
+        autolist::wake();
+    }
     Ok(settings)
 }
 
 /// The owner answers the first-run screen. Only here and in `unbrowse-node terms accept` is an acknowledgement made.
 fn accept_terms(keep_off: bool) -> Result<store::Settings, String> {
     let _held = store::settings_held();
-    let s = terms::acknowledged(store::load_settings(), keep_off);
+    let mut s = terms::acknowledged(store::load_settings(), keep_off);
+    if !keep_off && s.share_routes != store::ShareMode::Off {
+        s.share_previewed = true;
+    }
     store::save_settings(&s)?;
+    if !keep_off {
+        autolist::wake();
+    }
     Ok(s)
 }
 
@@ -682,14 +703,23 @@ async fn call_route(node: St<'_>, id: String, inputs: HashMap<String, String>) -
     });
     // Another contributor's route the rule refused was never sent: its body is set aside and the kept copy let go, as
     // for an agent's call (`api::call`), so the owner isn't handed it again either (R2.28).
-    if let (Ok(res), Some(f)) = (&r, &kept.fetched) {
-        match &res.refused {
-            Some(why) if share::refused_for_what_it_says(&kept) => {
-                node.share.set_aside(&f.content_id, why);
-                share::drop_cached(node, &kept).await;
+    // Own live listed routes that fail a real call (`!ok && !possible_commit`) auto-delist in the background
+    // (`decide.delist-on-failure-and-backfill-listing`).
+    if let Ok(res) = &r {
+        if let Some(f) = &kept.fetched {
+            match &res.refused {
+                Some(why) if share::refused_for_what_it_says(&kept) => {
+                    node.share.set_aside(&f.content_id, why);
+                    share::drop_cached(node, &kept).await;
+                }
+                Some(why) => node.share.rest(&f.content_id, why),
+                None => {}
             }
-            Some(why) => node.share.rest(&f.content_id, why),
-            None => {}
+        } else if let Some(why) = autolist::auto_delist_reason(&kept, res) {
+            let (node, id) = (node.clone(), kept.id.clone());
+            tokio::spawn(async move {
+                let _ = autolist::delist_failed(&node, id, Some(why)).await;
+            });
         }
     }
     node.events.emit("activity", ());
@@ -1403,11 +1433,17 @@ async fn done(node: &Node, r: Result<String, String>) -> Result<String, String> 
 }
 
 async fn faucet(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(node, chain::faucet(&node.chain, node.key()?, amount).await).await
+    let tx = done(node, chain::faucet(&node.chain, node.key()?, amount).await).await?;
+    FUNDED.notify_waiters();
+    autolist::wake();
+    Ok(tx)
 }
 
 async fn deposit(node: St<'_>, amount: f64) -> Result<String, String> {
-    done(node, chain::deposit(&node.chain, node.key()?, amount).await).await
+    let tx = done(node, chain::deposit(&node.chain, node.key()?, amount).await).await?;
+    FUNDED.notify_waiters();
+    autolist::wake();
+    Ok(tx)
 }
 
 async fn request_withdraw(node: St<'_>, amount: f64) -> Result<String, String> {
@@ -1482,16 +1518,14 @@ const STARTING_FEE: f64 = chain::DEFAULT_FEE_USDC;
 async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let _publishing = listing::begin_publish(&id);
     let route = store::load_route(&id).ok_or("no such route")?;
-    // Listing needs the node on the network, and a route learned before it joined stays on this node for good (R1.35, R2.8).
-    let Some(since) = link::on_network(node) else {
+    // Listing needs the node on the network; once on it, routes learned earlier backfill and may be listed too
+    // (`decide.delist-on-failure-and-backfill-listing`).
+    let Some(_since) = link::on_network(node) else {
         return Err(match terms::standing(&store::load_settings()) {
             terms::Standing::TermsDue => terms::due(),
             _ => "this node is off the network, so routes stay on it (`unbrowse-node network on` joins on its own wallet)".into(),
         });
     };
-    if route.local_since(Some(since)) {
-        return Err("this route was learned while the node was off the network, so it stays on this node".into());
-    }
     if route.fetched.is_some() {
         return Err("this route's body is another contributor's listing: it runs here, and only they list it".into());
     }
@@ -1533,10 +1567,10 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
     let entry_hex = format!("{entry:#x}");
     // Serialize entry-step read, relist write, and local listing marker update against concurrent `delist_route` (`BOOK`).
     let _book = listing::lock_book().await;
-    // If the owner delisted THIS route while `publish`/`republish` was finishing its launch/stake step, honour the later
-    // delist instead of flipping the local marker live again and sending `relistEntry`.
+    // If the owner or failure auto-delist withdrew THIS route while `publish`/`republish` was finishing, honour the
+    // later delist instead of flipping the local marker live again and sending `relistEntry`.
     if delist_seq(&id) != delist_before {
-        if let Some(current) = store::load_route(&id).filter(|r| r.share == Some(false) && r.listing.as_ref().is_some_and(|l| !l.live)) {
+        if let Some(current) = store::load_route(&id).filter(|r| (r.share == Some(false) || r.auto_delisted_failure) && r.listing.as_ref().is_some_and(|l| !l.live)) {
             return Ok(current);
         }
     }
@@ -1544,11 +1578,13 @@ async fn list_route(node: St<'_>, id: String) -> Result<store::Route, String> {
         chain::settle_pending_show(&node.chain, prev_entry).await?;
     }
     let mut route = store::update_route(&id, |r| {
+        r.auto_delisted_failure = false;
         if r.listing.as_ref().is_none_or(|l| !l.live || !l.entry_id.eq_ignore_ascii_case(&entry_hex)) {
             r.listing = Some(store::Listing { entry_id: entry_hex, tx: String::new(), listed_at: store::now(), live: true });
         }
     })?
     .ok_or("the route was deleted while it was listed; delist the entry")?;
+    autolist::clear_failure_withdrawal_told(&id);
     let me = chain::owner_address(node.key()?)?;
     let wallet = listing::lister_wallet(&node.chain, node.key()?).await?;
     let on_chain = chain::entry_by_hash(&node.chain, entry).await?.map(|(by, e)| (by, e.live));
@@ -1692,6 +1728,28 @@ fn bump_delist_seq(route_id: &str) {
 /// it again (`autolist::share_route`). An entry only the owner's wallet can delist answers an error saying what it sends:
 /// the node has done its part, and the network still shows the entry.
 async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> {
+    delist_route_for(node, id, true).await
+}
+
+/// Updates a route's local listing and sharing flags after delisting (`opt_out` = manual/refused vs auto-delist on failure).
+fn apply_delist_mark(r: &mut store::Route, opt_out: bool, tx: String) {
+    if opt_out {
+        r.share = Some(false);
+        r.auto_delisted_failure = false;
+    } else {
+        r.auto_delisted_failure = r.share != Some(false);
+    }
+    if let Some(l) = r.listing.as_mut() {
+        l.live = false;
+        l.tx = tx;
+    }
+}
+
+/// Shared on-chain + peer delist path. When `opt_out` is `true` (manual delist or refused-body withdrawal), sets
+/// `r.share = Some(false)` so the node never re-lists it by itself. When `opt_out` is `false` (automatic delist after
+/// a real call failure, `decide.delist-on-failure-and-backfill-listing`), preserves `r.share` and records
+/// `auto_delisted_failure = true` so the route becomes eligible again once repaired and passing.
+pub(crate) async fn delist_route_for(node: St<'_>, id: String, opt_out: bool) -> Result<store::Route, String> {
     let _book = listing::lock_book().await;
     bump_delist_seq(&id);
     let route = store::load_route(&id).ok_or("no such route")?;
@@ -1738,14 +1796,8 @@ async fn delist_route(node: St<'_>, id: String) -> Result<store::Route, String> 
             _ => {}
         }
     }
-    let route = store::update_route(&id, |r| {
-        r.share = Some(false);
-        if let Some(l) = r.listing.as_mut() {
-            l.live = false;
-            l.tx = tx;
-        }
-    })?
-    .ok_or("the entry is delisted; the route was deleted meanwhile")?;
+    let route = store::update_route(&id, |r| apply_delist_mark(r, opt_out, tx))?
+        .ok_or("the entry is delisted; the route was deleted meanwhile")?;
     drop(_book);
     peers::listings_changed().await;
     share::stop_serving_own(node, &route.id).await;
@@ -3096,6 +3148,9 @@ fn network_cli(args: &[String]) -> i32 {
             if terms::standing(&s) == terms::Standing::TermsDue {
                 "on, once the terms are acknowledged (`unbrowse-node terms show`, then `unbrowse-node terms accept`)"
             } else {
+                if s.share_routes != store::ShareMode::Off {
+                    s.share_previewed = true;
+                }
                 "on: the node joins the peer network"
             }
         }
@@ -3265,8 +3320,11 @@ fn share_cli(args: &[String]) -> i32 {
             let _held = store::settings_held();
             let mut s = store::load_settings();
             s.share_routes = mode;
-            // Choosing a mode is the notice's point made: it needn't be shown again.
+            // Choosing a mode is the notice's point made: it needn't be shown again, and enabling sharing approves preview.
             s.share_notice_seen = true;
+            if mode != store::ShareMode::Off {
+                s.share_previewed = true;
+            }
             store::save_settings(&s).map(|_| {
                 let cap_note = s.list_per_day().map(|n| format!(", at most {n} a day")).unwrap_or_default();
                 match mode {
@@ -4247,6 +4305,7 @@ async fn join_peers(n: Arc<Node>, port: u16) {
     let mut said_off = false;
     let mut said_old = false;
     let mut said_waiting: Option<String> = None;
+    let mut woke_on_join = false;
     let mut wait = BOOT_RETRY;
     loop {
         if !n.unlocked() || !network_on() {
@@ -4267,6 +4326,10 @@ async fn join_peers(n: Arc<Node>, port: u16) {
         }
         if let Ok(me) = identity(&n) {
             link::note_joined(&me.address);
+            if !woke_on_join {
+                autolist::wake();
+                woke_on_join = true;
+            }
         }
         // Not before it is ready: a node that couldn't be paid or couldn't sign announces and serves nothing.
         if let Err(why) = health::to_join(&n) {
@@ -4288,6 +4351,7 @@ async fn join_peers(n: Arc<Node>, port: u16) {
             Ok(net) => {
                 let _ = n.net.set(net);
                 *health::JOIN_ERROR.locked() = None;
+                autolist::wake();
                 return;
             }
             Err(e) => {
@@ -4450,7 +4514,11 @@ async fn claim_loop(n: &Arc<Node>) {
             "a background pass completed after the chain held it up for over two minutes",
             &serde_json::json!({ "seconds": started.elapsed().as_secs() })
         );
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+            _ = autolist::WAKE.notified() => {}
+            _ = FUNDED.notified() => {}
+        }
     }
 }
 
@@ -4469,6 +4537,7 @@ pub async fn top_up(n: &Node) -> bool {
         Ok(Some(_)) => {
             n.events.emit("activity", ());
             FUNDED.notify_waiters();
+            autolist::wake();
             true
         }
         Ok(None) => false,
@@ -5415,6 +5484,41 @@ mod tests {
         assert!(!network_on(), "kept off");
         accept_terms(false).unwrap();
         assert!(network_on());
+    }
+
+    #[test]
+    fn apply_delist_mark_distinguishes_manual_opt_out_from_auto_failure_delist() {
+        let mk = |share: Option<bool>| -> store::Route {
+            let mut r: store::Route = serde_json::from_value(serde_json::json!({
+                "id": "d1", "site": "shop.example", "what": "list items", "method": "GET", "path": "/api/items",
+                "root": "https://shop.example/", "inputs": [], "steps": 1, "browser_assisted": false, "walk_without_fragment": true,
+                "read_by": crate::store::ReadBy::current(), "write": false, "provisional": false, "learned_at": 1,
+                "graph": { "steps": [], "provisional": false }
+            }))
+            .unwrap();
+            r.share = share;
+            r.listing = Some(store::Listing { entry_id: "0x1".into(), tx: String::new(), listed_at: 1, live: true });
+            r
+        };
+
+        let mut manual = mk(None);
+        manual.auto_delisted_failure = true;
+        apply_delist_mark(&mut manual, true, "0xman".into());
+        assert_eq!(manual.share, Some(false));
+        assert!(!manual.auto_delisted_failure);
+        assert!(!manual.listing.as_ref().unwrap().live);
+        assert_eq!(manual.listing.as_ref().unwrap().tx, "0xman");
+
+        let mut auto_default = mk(None);
+        apply_delist_mark(&mut auto_default, false, "0xauto".into());
+        assert_eq!(auto_default.share, None, "auto-delist must not force share=false");
+        assert!(auto_default.auto_delisted_failure);
+        assert!(!auto_default.listing.as_ref().unwrap().live);
+
+        let mut auto_opted_out = mk(Some(false));
+        apply_delist_mark(&mut auto_opted_out, false, "0xauto2".into());
+        assert_eq!(auto_opted_out.share, Some(false));
+        assert!(!auto_opted_out.auto_delisted_failure, "explicit owner opt-out is never overwritten");
     }
 
     /// The owner's folder takes over the Keychain's root key, so a dev build keeps the owner's identity; a scratch

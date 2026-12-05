@@ -1262,6 +1262,7 @@ fn is_locally_live(route_id: &str, entry: FixedBytes<32>) -> bool {
     let want = format!("{entry:#x}");
     store::load_route(route_id).is_some_and(|r| {
         r.listing.as_ref().is_some_and(|l| l.live && l.entry_id.eq_ignore_ascii_case(&want))
+            && r.stats.consecutive_failures == 0
             && crate::optout::known_refusal(&r).is_none()
     })
 }
@@ -2111,6 +2112,11 @@ mod tests {
         route.listing.as_mut().unwrap().live = true;
         store::save_route(&route).unwrap();
         assert!(is_locally_live("r1", e1));
+        route.stats.consecutive_failures = 1;
+        store::save_route(&route).unwrap();
+        assert!(!is_locally_live("r1", e1), "failing route is never treated as locally live");
+        route.stats.consecutive_failures = 0;
+        store::save_route(&route).unwrap();
         assert!(!is_locally_live("r1", e2), "withdrawn or superseded body entry_id is never treated as locally live");
         assert!(try_delete("r1", || Ok(())).is_ok());
         {

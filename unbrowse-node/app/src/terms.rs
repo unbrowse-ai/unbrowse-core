@@ -105,7 +105,10 @@ pub fn cli(args: &[String]) -> i32 {
         }
         Some("accept") => {
             let keep_off = !s.peer_network;
-            let s = acknowledged(s, keep_off);
+            let mut s = acknowledged(s, keep_off);
+            if !keep_off && s.share_routes != store::ShareMode::Off {
+                s.share_previewed = true;
+            }
             match store::save_settings(&s) {
                 Ok(()) => {
                     println!("accepted terms {TERMS_VERSION}: {}", joining(&s));
@@ -170,6 +173,16 @@ mod tests {
     #[test]
     fn the_version_asked_about_is_the_latest_the_documents_carry() {
         assert_eq!(TERMS_VERSION, version_of(TERMS).max(version_of(PRIVACY)));
+    }
+
+    #[test]
+    fn terms_accept_cli_approves_share_preview_when_network_is_on() {
+        let _home = store::scratch_home("terms-cli-preview");
+        assert!(!store::load_settings().share_previewed);
+        assert_eq!(cli(&["accept".into()]), 0);
+        let s = store::load_settings();
+        assert_eq!(standing(&s), Standing::Joins);
+        assert!(s.share_previewed, "explicit CLI terms accept approves share preview immediately");
     }
 }
 

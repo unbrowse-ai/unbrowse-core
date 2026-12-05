@@ -628,7 +628,7 @@ pub fn linked(node: St, link: &Link) {
         note: Some(format!("Wallet {}. {}", short(&link.owner), signed_in_note(s.share_routes))),
     });
     SIGNED_IN.notify_waiters();
-    crate::autolist::retry_now();
+    crate::autolist::wake();
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let n = node.clone();
         rt.spawn(async move { crate::agents::keep_granted(&n).await });
