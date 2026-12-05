@@ -59,6 +59,7 @@ mod heard;
 mod import;
 // What an install leaves on the machine besides the programs: the agent skill and the commands on the PATH.
 mod install;
+mod skill_sites;
 mod keychain_logins;
 mod inflight;
 mod leak;
@@ -4449,6 +4450,8 @@ fn main() {
     if install_due() {
         std::thread::spawn(install_now);
     }
+    // The node's route tools, as site files nested in each installed copy of the skill (`tools.skill-sites`).
+    skill_sites::start(legacy::Machine::here(""));
     // The browsers a node of this home launched itself (walks, tries, a bridge's visit) close with it. A node that died
     // never closed those it had open, and nothing else will: they go before this one launches any.
     let reaped = agent_browser_core::cdp::launched::keep_records_in(&store::home().join("browsers-launched"));

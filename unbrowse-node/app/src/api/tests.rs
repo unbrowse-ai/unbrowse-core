@@ -6822,6 +6822,29 @@ fn code_finds_the_route_tools_and_chains_them_in_the_sandbox() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// A route tool's name is a route's name to `unbrowse_call` too: an agent that read it in the skill's site files before
+/// its session listed the tool calls it by `route_id` and gets what the id gets; a name no route stands for is no route.
+#[test]
+fn unbrowse_call_takes_a_route_tools_name_for_its_route() {
+    let (home, rt, node, headers) = node_with_a_token("call-by-tool-name");
+    let site = crate::run::test_site(vec![("/api/items", 200, "application/json", r#"{"items":[{"id":1,"name":"desk lamp"}]}"#.to_string())]);
+    let url = format!("http://127.0.0.1:{site}/api/items?q=lamp");
+    let crate::learn::Plain::Route(route) = crate::learn::learn_plain(&url, "search the items", "You") else { panic!("a JSON url is its own route") };
+    let call = |route_id: &str| {
+        let (n, h) = (node.clone(), headers.clone());
+        let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "unbrowse_call", "arguments": { "route_id": route_id, "inputs": { "q": "lamp" } } } });
+        let (_, Json(m)) = rt.block_on(async move { mcp_answer(n, &h, msg).await });
+        serde_json::from_str::<Value>(m["result"]["content"][0]["text"].as_str().unwrap_or("null")).unwrap_or(Value::Null)
+    };
+    assert_eq!(call(&route.id)["ok"], json!(true));
+    let name = super::route_tools::kept().into_iter().find(|t| t.route.id == route.id).map(|t| t.name).expect("the route is a tool once it answered");
+    let by_name = call(&name);
+    assert_eq!(by_name["ok"], json!(true), "{by_name}");
+    assert!(serde_json::to_string(&by_name["data"]).unwrap().contains("desk lamp"));
+    assert_eq!(call("shop_example__nothing_000000")["outcome"], json!("no_route"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 // Steve QA 2026-11-24 (UNB-300): `{session}` in answers and route details where nothing of the session stood. Each test
 // below fails on staging 6443f61 and is held expected-to-fail (`should_panic` on "UNB-300") until the mask is fixed: a
 // fix makes it stop panicking, and the test then fails until its `should_panic` is removed.
