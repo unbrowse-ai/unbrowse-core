@@ -29,7 +29,7 @@ import { realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { LOCAL_VALUES, localValue, readManifest } from "./deploy.mjs";
+import { LOCAL_VALUES, localValue, readManifest, unfilled } from "./deploy.mjs";
 
 export const readManifestOr = (f, d = null) => { try { return readManifest(f); } catch { return d; } };
 const localEnv = () => Object.fromEntries(LOCAL_VALUES.map((k) => [k, localValue(k)]).filter(([, v]) => v !== undefined));
@@ -359,6 +359,13 @@ async function main() {
   const root = resolve(arg("root", process.cwd())), manifestPath = resolve(root, arg("manifest", ".deploy/manifest.json"));
   const m = readManifestOr(manifestPath);
   if (!m) { console.error(`no manifest at ${manifestPath}`); process.exit(2); }
+  if (["start", "tick", "judge"].includes(cmd)) {
+    const missing = unfilled(manifestPath);
+    if (missing.length) {
+      console.error(`TRAFFIC_FAIL ${manifestPath}: ${missing.join(", ")} is not set (the environment, or ~/.config/unbrowse/deploy.env); nothing was done`);
+      process.exit(2);
+    }
+  }
   const p = paths(root, env);
   if (cmd === "start") return start(root, manifestPath, env, m);
   if (cmd === "tick") process.exit(await tick(root, env));

@@ -742,7 +742,7 @@ fn chrome_menus_of(fields: &[Field], goal_text: &str, wanted: &[goal::Field]) ->
         }
         wanted.iter().any(|w| {
             let matches_w = |f: &Field| names(&f.path, &w.word) || looks_like(f, w.shape);
-            fields.iter().filter(in_list).any(|f| matches_w(f))
+            fields.iter().filter(in_list).any(&matches_w)
                 && !fields.iter().any(|f| is_non_chrome(records_of(&f.path)) && f.kind != "empty" && f.kind != "object" && matches_w(f))
         })
     };
@@ -1046,19 +1046,26 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
     let an_amount = |f: &Field| {
         f.kind == "number" || f.kind == "money" || f.example.as_deref().is_some_and(|e| e.replace(',', "").parse::<f64>().is_ok() && !(e.len() > 1 && e.starts_with('0') && !e.starts_with("0.")))
     };
-    let nearest_named = |w: &goal::Field, list: &str| -> (Option<Near>, bool, bool) {
+    let nearest_named = |w: &goal::Field, list: &str| -> (Option<Near>, Option<Near>, bool) {
         let money = w.shape == Shape::Money;
         let mut cands: Vec<&&Field> = usable.iter().filter(|f| f.path.starts_with(list) && by_word(f, &w.word) && (!money || an_amount(f))).collect();
         let non_bool_only = cands.iter().any(|f| f.kind != "true/false");
         if non_bool_only {
             cands.retain(|f| f.kind != "true/false");
         }
-        let has_own = cands.iter().any(|f| records_of(&f.path) == list);
-        let exact_only = cands.iter().any(|f| exact_names(&f.path, &w.word) && (records_of(&f.path) == list || !has_own));
-        if exact_only {
-            cands.retain(|f| exact_names(&f.path, &w.word));
-        }
-        (nearest_of(cands, list, money), non_bool_only, exact_only)
+        let has_alias = cands.iter().any(|f| !exact_names(&f.path, &w.word));
+        let exact_near = if has_alias {
+            let has_own = cands.iter().any(|f| records_of(&f.path) == list);
+            let exact_cands: Vec<&&Field> = cands
+                .iter()
+                .copied()
+                .filter(|f| exact_names(&f.path, &w.word) && (records_of(&f.path) == list || !has_own))
+                .collect();
+            (!exact_cands.is_empty()).then(|| nearest_of(exact_cands, list, money)).flatten()
+        } else {
+            None
+        };
+        (nearest_of(cands, list, money), exact_near, non_bool_only)
     };
     let nearest_ok = |f: &Field, found: Option<Near>, list: &str| match found {
         Some(Near::OwnVarying(n)) => f.varies && records_of(&f.path) == list && steps_down(&f.path[list.len()..]) <= n,
@@ -1077,8 +1084,9 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
             // A word the goal asks for is the record's own field too: the nearest the word names, not each part's.
             let own = match main_list.filter(|l| f.path.starts_with(*l)) {
                 Some(list) => {
-                    let (found, non_bool_only, exact_only) = nearest_named(w, list);
-                    (!non_bool_only || f.kind != "true/false") && (!exact_only || exact_names(&f.path, &w.word)) && nearest_ok(f, found, list)
+                    let (found, exact_near, non_bool_only) = nearest_named(w, list);
+                    (!non_bool_only || f.kind != "true/false")
+                        && (nearest_ok(f, found, list) || (exact_near.is_some() && exact_names(&f.path, &w.word) && nearest_ok(f, exact_near, list)))
                 }
                 None => {
                     let matches_here = |g: &Field| {
@@ -1090,16 +1098,8 @@ pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &s
                                 by_word(g, &w.word)
                             }
                     };
-                    let exact_here = |g: &Field| {
-                        if beside {
-                            name_words(leaf(&g.path)).iter().any(|k| exact_word(k, &w.word))
-                        } else {
-                            exact_names(&g.path, &w.word)
-                        }
-                    };
                     let non_bool = usable.iter().any(|g| g.kind != "true/false" && matches_here(g));
-                    let exact = usable.iter().any(|g| (!non_bool || g.kind != "true/false") && matches_here(g) && exact_here(g));
-                    (!non_bool || f.kind != "true/false") && (!exact || exact_here(f))
+                    !non_bool || f.kind != "true/false"
                 }
             };
             (named && own) || (w.now && figure && traded(&f.path))

@@ -107,7 +107,7 @@ pub fn wants_one(goal: &str) -> bool {
         "top", "best", "latest", "recent", "breaking", "trending", "popular", "featured", "new", "hot", "upcoming",
         "current", "main", "today", "daily", "live", "published",
     ];
-    let preps = ["of", "in", "for", "from", "on", "at", "about", "with", "by", "to"];
+    let preps = ["of", "in", "for", "from", "on", "at", "about", "with", "without", "by", "to", "and", "or", "plus"];
     let plural = |w: &str| {
         w.chars().count() >= 4
             && w.ends_with('s')
@@ -1136,9 +1136,11 @@ mod tests {
         assert!(!wants_one("show the latest tags for images"));
         assert!(!wants_one("show me the product listings"));
         assert!(!wants_one("get top news headlines"));
+        assert!(!wants_one("get top news headlines and links"));
         assert!(!wants_one("get top 10 movies of 2026"));
         assert!(!wants_one("get latest tech stories in Asia"));
         assert!(wants_one("get the latest published version of react"));
+        assert!(wants_one("get the latest version and release notes"));
         assert!(wants_one("get repository stars"));
         assert!(wants_one("get current bitcoin price"));
     }

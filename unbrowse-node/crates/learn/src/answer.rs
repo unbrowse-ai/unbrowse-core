@@ -808,13 +808,14 @@ pub fn is_sign_in_wall(got: &Exchange) -> bool {
     };
     let doc = scraper::Html::parse_document(body);
     let forms = form_sign_in_info(&doc);
-    let has_sign_in_form = forms.iter().any(|(is_login, _)| *is_login);
+    let has_sign_in_form = forms.iter().any(|(is_login, _, _)| *is_login);
     let password_sel = scraper::Selector::parse("input[type=password i]").expect("static selector");
     let has_password = doc.select(&password_sel).any(|input| !creates_a_password(input));
     if has_sign_in_heading(&doc) && (has_sign_in_form || has_password || has_sign_in_cta(&doc)) {
         return true;
     }
-    if !forms.is_empty() && forms.iter().all(|(is_login, _)| *is_login) && forms.iter().any(|(_, visible)| *visible) {
+    let content_forms: Vec<_> = forms.iter().filter(|(_, _, chrome)| !*chrome).collect();
+    if !content_forms.is_empty() && content_forms.iter().all(|(is_login, _, _)| *is_login) && content_forms.iter().any(|(_, visible, _)| *visible) {
         let read = crate::page::read(body, &got.url);
         if read["text"].as_str().is_some_and(|t| t.chars().count() < 1500) {
             return true;
@@ -876,7 +877,13 @@ fn element_is_hidden(el: scraper::ElementRef<'_>) -> bool {
         })
 }
 
-fn form_sign_in_info(doc: &scraper::Html) -> Vec<(bool, bool)> {
+fn in_page_chrome(form: scraper::ElementRef<'_>) -> bool {
+    form.ancestors()
+        .filter_map(scraper::ElementRef::wrap)
+        .any(|el| matches!(el.value().name(), "header" | "nav" | "footer" | "aside"))
+}
+
+fn form_sign_in_info(doc: &scraper::Html) -> Vec<(bool, bool, bool)> {
     let form_sel = scraper::Selector::parse("form").expect("static selector");
     doc.select(&form_sel)
         .map(|form| {
@@ -884,7 +891,7 @@ fn form_sign_in_info(doc: &scraper::Html) -> Vec<(bool, bool)> {
             let hidden = std::iter::once(form)
                 .chain(form.ancestors().filter_map(scraper::ElementRef::wrap))
                 .any(element_is_hidden);
-            (is_login, !hidden)
+            (is_login, !hidden, in_page_chrome(form))
         })
         .collect()
 }
@@ -1479,6 +1486,14 @@ mod tests {
         let mut hidden_oauth = ex("GET", "https://blog.example/note", 200, hidden_oauth_article);
         hidden_oauth.response_mime = "text/html".into();
         assert!(!is_sign_in_wall(&hidden_oauth), "hidden wrapper around an OAuth form must not make a public page look like a sign-in wall");
+
+        let header_login_article = r#"<!doctype html><html><head><title>Quick Note | Blog</title></head><body>
+            <header><form action="/login" method="post"><input type="email" name="email"/><button>Sign in</button></form></header>
+            <main><article><h1>Quick Note</h1><p>Short readable public article.</p></article></main>
+        </body></html>"#;
+        let mut header_login = ex("GET", "https://blog.example/note", 200, header_login_article);
+        header_login.response_mime = "text/html".into();
+        assert!(!is_sign_in_wall(&header_login), "optional login form inside header chrome must not mark a short public article as a sign-in wall");
     }
 
     /// A feed served as one line of XML reads as its items, each by its children's texts: RSS's items, Atom's entries
