@@ -28,9 +28,10 @@ concurrency:
 
 permissions: {}
 
-# Model calls use ChatGPT subscription OAuth through agent_cli.py.
+# Model calls use Claude subscription OAuth through the pinned Claude Code CLI via agent_cli.py.
 env:
-  AGENT_AUTH: chatgpt
+  AGENT_CLI: claude
+  AGENT_AUTH: claude
 
 jobs:
   place:
@@ -87,20 +88,27 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - name: The model CLI (opencode)
+      - name: Install the pinned Claude CLI
         if: steps.plan.outputs.act == 'true'
         run: |
-          npm i --silent --no-audit --no-fund --prefix "$RUNNER_TEMP/agent-cli" @opencode/cli@2.4.1
-          echo "$RUNNER_TEMP/agent-cli/node_modules/.bin" >> "$GITHUB_PATH"
+          npm ci --silent --ignore-scripts --prefix .github/tools/claude-cli
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
+      - name: Pick the Claude credential that answers
+        id: credential
+        if: steps.plan.outputs.act == 'true'
+        env:
+          CLAUDE_BIN: ${{ github.workspace }}/.github/tools/claude-cli/node_modules/.bin/claude
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          TOKEN_2: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
+        run: sh .github/scripts/claude-credential.sh TOKEN TOKEN_2
       # The agent: Read, Edit and Write in the work tree, Glob and Grep to find its way; no shell, no web, no GitHub
       # token, nothing read or written in the runner's temp folder. The node's own tests run in CI on the pull request.
       - name: Propose the fix
         id: claude
         if: steps.plan.outputs.act == 'true'
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.credential.outputs.name == 'TOKEN_2' && secrets.CLAUDE_CODE_OAUTH_TOKEN_2 || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           PROMPT: >-
             A push to staging turned CI red. Read .autofix/run.md (the run and which jobs and steps failed) and
             .autofix/failed.log (the end of each failed step's log), then the code they name, and fix the cause in

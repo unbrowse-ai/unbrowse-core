@@ -29,7 +29,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  AGENT_AUTH: chatgpt
+  AGENT_CLI: claude
+  AGENT_AUTH: claude
 
 jobs:
   # Where this workflow's agent jobs run (UNB-166): one of Lewis's own runners while one is free, else a GitHub-hosted
@@ -108,18 +109,15 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
-      - name: Install the pinned opencode CLI
+      - name: Install the pinned Claude CLI
         run: |
-          npm ci --ignore-scripts --prefix .github/tools/opencode
-          node .github/tools/opencode/node_modules/@opencode/cli/postinstall.mjs
-          .github/tools/opencode/node_modules/.bin/opencode --version
-          echo "$GITHUB_WORKSPACE/.github/tools/opencode/node_modules/.bin" >> "$GITHUB_PATH"
+          npm ci --ignore-scripts --prefix .github/tools/claude-cli
+          node .github/tools/claude-cli/node_modules/@anthropic-ai/claude-code/install.cjs
+          .github/tools/claude-cli/node_modules/.bin/claude --version
 
       - name: Draft the hand-written SDK changes
         env:
-          OPENCODE_CHATGPT_ACCESS_TOKEN: ${{ secrets.OPENCODE_CHATGPT_ACCESS_TOKEN }}
-          OPENCODE_CHATGPT_CREDENTIAL_URL: ${{ vars.OPENCODE_CHATGPT_CREDENTIAL_URL }}
-          OPENCODE_CHATGPT_CREDENTIAL_KEY: ${{ secrets.OPENCODE_CHATGPT_CREDENTIAL_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN || secrets.CLAUDE_CODE_OAUTH_TOKEN_2 }}
           PROMPT: |
             The node's machine-readable API, unbrowse-node/agent-api.json, changed on staging (commit ${{ github.sha }}).
             The generator (unbrowse-sdk/codegen/generate.py) has already rewritten the files it owns:

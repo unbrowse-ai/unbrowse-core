@@ -128,12 +128,12 @@ class Workflows(unittest.TestCase):
                 self.assertIn("key: ${{ steps.inputs.outputs.key }}", steps[look])
                 self.assertIn("lookup-only: true", steps[look])
                 self.assertNotIn("restore-keys", steps[look], "only an exact match is a pass")
-                preflight = [s for s in steps[1:key] if "name: Check the subscription OAuth grant" in s]
-                self.assertEqual(len(preflight), 1)
-                self.assertEqual(condition(preflight[0]), "")
-                self.assertEqual(preflight[0].strip().splitlines()[-1].strip(),
-                                 "run: python3 -I .github/scripts/agent_cli.py --check-subscription")
-                self.assertFalse(any(SPENDS.search(code(s)) for s in steps[1:key] if s not in preflight),
+                preflight = [s for s in steps[:key] if "id: auth" in s]
+                if name == "pr-agent-checks.yml":
+                    self.assertEqual(len(preflight), 1)
+                else:
+                    self.assertEqual(preflight, [])
+                self.assertFalse(any(SPENDS.search(code(s)) for s in steps[:key] if s not in preflight),
                                  "nothing is spent before the lookup")
                 self.assertEqual(unguarded(steps), [])
 
