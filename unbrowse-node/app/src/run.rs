@@ -1812,13 +1812,19 @@ pub(crate) fn as_a_reply(route: &store::Route, values: &HashMap<String, String>,
 fn read_reply_markup(route: &store::Route, data: serde_json::Value, asked_for: &[String], wanted: &[unbrowse_learn::goal::Field]) -> (serde_json::Value, Vec<String>) {
     let (true, Ok(base)) = (asked_for.is_empty(), url::Url::parse(&route.root)) else { return (data, Vec::new()) };
     use unbrowse_learn::goal;
-    if wanted.iter().any(|field| field.shape == goal::Shape::Link) {
+    if !wanted.is_empty() {
         let holding = if goal::wants_one(&route.what) {
             goal::holding_for_goal(&data, wanted, &[], &route.what)
         } else {
             goal::list_holding_for_goal(&data, wanted, &[], &route.what)
         };
-        if holding.has_shapes() && holding.has_record_fields(&route.what, wanted) {
+        let asks_links = wanted.iter().any(|field| field.shape == goal::Shape::Link);
+        let answered = if asks_links {
+            holding.has_shapes() && holding.has_record_fields(&route.what, wanted)
+        } else {
+            !holding.covered.is_empty() && holding.has_shapes()
+        };
+        if answered {
             return (data, Vec::new());
         }
     }
@@ -3566,5 +3572,91 @@ mod tests {
         assert!(!changed.ok, "changing f to 'top' when SearchTimeline only has Latest must not succeed browserless");
         assert!(seen.lock().unwrap().iter().all(|p| !p.contains("q=seedance")), "changed f=top must not send the stale Latest request: {:?}", seen.lock().unwrap());
         let _ = &mut r;
+    }
+
+    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-377): replaying a repository route for a
+    /// different repo dropped `stargazerCount` because `read_reply_markup` unconditionally extracted links from
+    /// embedded README HTML (`overviewFiles[].richText`) and overwrote `route.fields`, even though the goal did
+    /// not ask for links and the structured JSON already held the star count.
+    #[test]
+    fn github_replay_for_different_repo_keeps_star_count_over_readme_markup() {
+        store::scratch_home("run-github-replay-stars");
+        let readme_links: String = (0..24)
+            .map(|i| format!(r#"<p><a href="https://docs.example/section-{i}">Section {i} documentation guide with extra detail to cross markup threshold</a></p>"#))
+            .collect();
+        let readme_html = format!("<article><h1>Serde</h1>{readme_links}</article>");
+        assert!(readme_html.len() >= 2000);
+        let body = serde_json::json!({
+            "payload": {
+                "codeViewRepoRoute": {
+                    "overview": {
+                        "sidebarAboutData": {
+                            "repoName": "serde",
+                            "description": "Serialization framework for Rust",
+                            "stargazerCount": 11108,
+                            "star": { "viewerHasStarred": false, "canStar": false }
+                        },
+                        "overviewFiles": [
+                            { "displayName": "README.md", "richText": readme_html }
+                        ]
+                    }
+                }
+            }
+        });
+        let port = test_site(vec![("/serde-rs/serde", 200, "application/json", body.to_string())]);
+        let mut route: store::Route = serde_json::from_value(serde_json::json!({
+            "id": "repo-stars",
+            "site": "127.0.0.1",
+            "what": "get repository stars",
+            "method": "GET",
+            "path": "/{path[0]}/{path[1]}",
+            "root": format!("http://127.0.0.1:{port}/tokio-rs/tokio"),
+            "inputs": [
+                { "name": "part0", "secret": false, "default": "tokio-rs" },
+                { "name": "part1", "secret": false, "default": "tokio" }
+            ],
+            "steps": 1,
+            "browser_assisted": false,
+            "walk_without_fragment": true,
+            "read_by": crate::store::ReadBy::current(),
+            "write": false,
+            "provisional": false,
+            "learned_at": 1,
+            "fields": [
+                "payload.codeViewRepoRoute.overview.sidebarAboutData.stargazerCount",
+                "payload.codeViewRepoRoute.overview.sidebarAboutData.repoName"
+            ],
+            "graph": {
+                "provisional": false,
+                "steps": [{
+                    "exchange": 0,
+                    "method": "GET",
+                    "status": 200,
+                    "url": format!("http://127.0.0.1:{port}/{{path[0]}}/{{path[1]}}"),
+                    "needs_browser": false,
+                    "fields": [
+                        { "loc": { "in": "path", "key": 0 }, "class": "input", "name": "part0", "secret": false, "default": "tokio-rs" },
+                        { "loc": { "in": "path", "key": 1 }, "class": "input", "name": "part1", "secret": false, "default": "tokio" }
+                    ]
+                }]
+            }
+        }))
+        .unwrap();
+        route.stats.fields_rule = unbrowse_learn::fields::DEFAULTS_RULE;
+        store::save_route(&route).unwrap();
+
+        let replayed = call(
+            "repo-stars",
+            &HashMap::from([("part0".into(), "serde-rs".into()), ("part1".into(), "serde".into())]),
+            "You",
+        )
+        .unwrap();
+        assert!(replayed.ok, "replay for another repo must succeed: {:?}", replayed.error);
+        let data = replayed.data.expect("replay data");
+        assert_eq!(
+            data["payload"]["codeViewRepoRoute"]["overview"]["sidebarAboutData"]["stargazerCount"],
+            11108,
+            "replayed reply must keep stargazerCount instead of README links: {data}"
+        );
     }
 }

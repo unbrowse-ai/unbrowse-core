@@ -512,7 +512,8 @@ fn keys(path: &str) -> Vec<&str> {
 /// 11: a link of any length is a link, `-ies` words are their `-y` keys, highs and lows are a key's max and min, a word
 /// for a cost is measured by amounts, a name deep in a record is a part's, and a value the same in every record is the
 /// list's (2026-12-04, UNB-373).
-pub const DEFAULTS_RULE: u32 = 11;
+/// 12: a goal's `stars` also matches `stargazer` keys such as `stargazerCount` (2026-12-05, UNB-377).
+pub const DEFAULTS_RULE: u32 = 12;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
 /// rule could tell its records from its counts, they hand back the counts alone. Such defaults are chosen again; the
@@ -639,8 +640,13 @@ fn singular(w: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Words that name the same end of a range: a goal's `highs` and `lows` are a key's `max` and `min`.
-const SAME_WORDS: [&[&str]; 2] = [&["high", "max", "maximum", "highest"], &["low", "min", "minimum", "lowest"]];
+/// Words that name the same thing across goals and JSON keys: a goal's `highs`/`lows` are `max`/`min`, and `stars`
+/// matches `stargazer` (`stargazerCount`, as `goal::Read::carries` already recognizes).
+const SAME_WORDS: [&[&str]; 3] = [
+    &["high", "max", "maximum", "highest"],
+    &["low", "min", "minimum", "lowest"],
+    &["star", "stargazer"],
+];
 
 /// Whether a key's word `key` names what a goal's word `word` asks for: the same word, plural or not, or one that names
 /// the same end of a range (`SAME_WORDS`).
@@ -2218,5 +2224,37 @@ mod tests {
         // A formatted label with no plain twin is a value, and a value said twice with no markup is no copy.
         assert!(copies(&paths(&json!({ "items": [{ "label": "<b>New</b>", "id": "7", "key": "7" }, { "label": "<b>Old</b>", "id": "8", "key": "8" }] }))).is_empty());
         assert_eq!(unmarked("go <em>rust</em> & a < b"), "go rust & a < b");
+    }
+
+    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-377): a repository route asked for "stars"
+    /// kept boolean `star.viewerHasStarred` / `star.canStar` and dropped the numeric `stargazerCount` because
+    /// `same_word` did not match `stargazer` to `star`.
+    #[test]
+    fn github_stars_goal_keeps_stargazer_count_on_different_repo() {
+        let answer = json!({
+            "payload": {
+                "codeViewRepoRoute": {
+                    "overview": {
+                        "sidebarAboutData": {
+                            "repoName": "serde",
+                            "description": "Serialization framework for Rust",
+                            "stargazerCount": 11108,
+                            "forksCount": 900,
+                            "star": { "viewerHasStarred": false, "canStar": false }
+                        }
+                    }
+                }
+            }
+        });
+        let d = defaults_on(
+            &paths(&answer),
+            "get repository stars",
+            &["serde-rs".into(), "serde".into()],
+            "https://code.example/tokio-rs/tokio",
+        );
+        assert!(
+            d.iter().any(|p| p.ends_with("stargazerCount")),
+            "stargazerCount must be included in defaults for a stars goal: {d:?}"
+        );
     }
 }
