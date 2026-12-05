@@ -1,0 +1,25 @@
+{
+  "claim": "CI and gate workflows never depend on GitHub-hosted macOS or Windows runners (UNB-343): npm-install-gate routes Linux via CI_LINUX_LARGE and macOS via MAC_RUNNER, and Windows rows in npm-install-gate and installers-device-test run only when WINDOWS_RUNNER is set and skip with a summary note otherwise",
+  "test": [
+    "python3",
+    ".github/scripts/test/test_workflow_security.py",
+    "-k",
+    "test_npm_install_gate_and_device_test_use_billing_free_runners_and_skip_windows_when_unset"
+  ],
+  "inputs": [
+    ".github/workflows/npm-install-gate.yml",
+    ".github/workflows/installers-device-test.yml",
+    ".github/scripts/npm-install-gate.mjs"
+  ],
+  "verifier_inputs": [
+    ".github/scripts/test/test_workflow_security.py",
+    ".github/scripts/test/test_ci_on_our_machines.py",
+    ".github/scripts/test/test_revert_ci_skip.py",
+    ".github/qa/test_mac_runner.py"
+  ],
+  "qualified": {
+    "at": "2026-12-05T04:18:00+00:00",
+    "by": "pre-work",
+    "exit": 1
+  }
+}

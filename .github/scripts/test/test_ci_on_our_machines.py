@@ -13,17 +13,22 @@ import unittest
 import yaml
 
 CI = pathlib.Path(__file__).resolve().parents[2] / "workflows" / "ci.yml"
+WORKFLOWS = CI.parent
 
-# Linux jobs run on Boat VMs (boat-small, boat, boat-large, boat-xlarge), core-routed CI_LINUX_* (Boat/Steam failover),
-# or Ubuntu; macOS jobs run on macos-15.
+# Linux jobs run on Boat VMs (boat-small, boat, boat-large, boat-xlarge) or core-routed CI_LINUX_* (Boat/Steam failover);
+# macOS jobs route through vars.MAC_RUNNER (Lewis's Mac); Windows jobs run only when vars.WINDOWS_RUNNER is set (UNB-343).
 LINUX_RUNNERS = {
     "boat-small", "boat", "boat-large", "boat-xlarge",
-    "ubuntu-24.04", "ubuntu-latest", "core-ci-linux",
+    "core-ci-linux",
 }
 ROUTED_LINUX = re.compile(
     r"^\$\{\{ fromJSON\(\(github\.repository == 'unbrowse-ai/unbrowse-core' && vars\.CI_LINUX_(SMALL|MEDIUM|LARGE)\) \|\| '\"(boat-small|boat|boat-large)\"'\) \}\}$"
 )
-MAC = {"macos-15", "core-ci-mac"}
+ROUTED_MAC = "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'macos-15' }}"
+OPT_IN_WINDOWS = "${{ fromJSON(vars.WINDOWS_RUNNER) }}"
+MAC = {ROUTED_MAC, "core-ci-mac"}
+PLACED = re.compile(r"^\$\{\{ fromJSON\(needs\.place\.outputs(?:\.\w+|\[format\('\w+\{0\}', matrix\.\w+\)\])\) \}\}$")
+RAW_GH = re.compile(r"^(ubuntu-|macos-|windows-)")
 
 
 def runners(job):
@@ -43,6 +48,39 @@ class OurMachinesTest(unittest.TestCase):
             for runner in runners(job):
                 ok = runner in (LINUX_RUNNERS | MAC) or bool(ROUTED_LINUX.match(str(runner)))
                 self.assertTrue(ok, f"{name} runs on {runner}, which is not a Boat/Steam-routed Linux or Mac runner")
+
+    def test_no_pr_or_staging_push_workflow_asks_for_github_hosted_runners(self):
+        # UNB-343 (Lewis, 5 Dec 2026): PR and staging-push workflows must never ask for raw GitHub-hosted
+        # ubuntu-*/macos-*/windows-* runners that fail under a GitHub billing lock.
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            doc = yaml.safe_load(path.read_text()) or {}
+            on = doc.get("on", doc.get(True)) or {}
+            triggers = {on: None} if isinstance(on, str) else ({k: None for k in on} if isinstance(on, list) else dict(on))
+            runs_on_pr = "pull_request" in triggers or "pull_request_review" in triggers
+            push_cfg = triggers.get("push")
+            if "push" not in triggers:
+                runs_on_staging = False
+            elif not isinstance(push_cfg, dict):
+                runs_on_staging = True
+            elif "branches" in push_cfg:
+                runs_on_staging = "staging" in (push_cfg.get("branches") or [])
+            else:
+                runs_on_staging = "tags" not in push_cfg
+            if not (runs_on_pr or runs_on_staging):
+                continue
+            for jname, job in (doc.get("jobs") or {}).items():
+                if "uses" in job and job.get("runs-on") is None:
+                    continue
+                for r in runners(job):
+                    rs = str(r)
+                    self.assertNotRegex(rs, RAW_GH, f"{path.name}:{jname} asks for raw GitHub-hosted runner {rs}")
+                    allowed = (
+                        bool(ROUTED_LINUX.match(rs))
+                        or bool(PLACED.match(rs))
+                        or rs == ROUTED_MAC
+                        or (rs == OPT_IN_WINDOWS and "vars.WINDOWS_RUNNER != ''" in str(job.get("if", "")))
+                    )
+                    self.assertTrue(allowed, f"{path.name}:{jname} uses unrouted runner {rs!r} on PR/staging push")
 
     def test_the_contracts_the_spec_and_the_papers_copy_are_not_pull_request_checks(self):
         names = {str(job.get("name", key)) for key, job in self.jobs.items()}

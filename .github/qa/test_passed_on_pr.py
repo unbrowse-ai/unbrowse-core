@@ -133,9 +133,9 @@ class WhatItReads(unittest.TestCase):
             "slice job must persist gate-bank-slice-<tree>",
         )
         self.assertEqual(pp.WORKFLOW, ".github/workflows/pr-agent-checks.yml")
-        # Its last job is green only when every agent check passed (or was explicitly scoped out with scope+security
+        # Its last job is green only when every agent check passed (or was explicitly scoped out with place/scope+security
         # passing, in which case slice never runs and no gate-bank-slice-<tree> artifact exists to match).
-        self.assertIn('length == 8 and (to_entries | all(.value.result == "success"))', workflow)
+        self.assertIn('length == 6 and (to_entries | all(.value.result == "success"))', workflow)
 
 
 class Main(unittest.TestCase):

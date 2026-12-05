@@ -10,6 +10,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -106,6 +107,7 @@ function cleanEnv(home, extra = {}) {
     "UNBROWSE_NODE",
     "UNBROWSE_HOME",
     "UNBROWSE_PORT",
+    "UNBROWSE_CLAUDE",
     "CLAUDE_CONFIG_DIR",
     "UNBROWSE_CONFIG_DIR",
   ]) {
@@ -147,6 +149,79 @@ function ensureNpm(major, explicit, toolsDir) {
   const bin = IS_WIN ? join(dir, "node_modules", ".bin", "npm.cmd") : join(dir, "node_modules", ".bin", "npm");
   assert.ok(existsSync(bin), `missing npm@${version} bin at ${bin}`);
   return bin;
+}
+
+const OWNER_PORT = 7788;
+
+function makeFakeClaude(toolsDir) {
+  const scriptPath = join(toolsDir, "fake-claude.mjs");
+  writeFileSync(
+    scriptPath,
+    [
+      `import { existsSync, readFileSync, writeFileSync } from "node:fs";`,
+      `import { join } from "node:path";`,
+      `const a = process.argv.slice(2);`,
+      `const home = process.env.HOME || process.env.USERPROFILE;`,
+      `const path = join(home, ".claude.json");`,
+      `const cfg = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};`,
+      `function servers(scope) {`,
+      `  if (scope === "local") {`,
+      `    cfg.projects ??= {};`,
+      `    cfg.projects[process.cwd()] ??= {};`,
+      `    cfg.projects[process.cwd()].mcpServers ??= {};`,
+      `    return cfg.projects[process.cwd()].mcpServers;`,
+      `  }`,
+      `  cfg.mcpServers ??= {};`,
+      `  return cfg.mcpServers;`,
+      `}`,
+      `if (a[0] === "mcp" && a[1] === "add") {`,
+      `  const scope = a[3], name = a[4], rest = a.slice(5);`,
+      `  const dash = rest.indexOf("--");`,
+      `  const env = {};`,
+      `  for (let i = 1; i < dash; i += 2) {`,
+      `    const eq = rest[i].indexOf("=");`,
+      `    env[rest[i].slice(0, eq)] = rest[i].slice(eq + 1);`,
+      `  }`,
+      `  if (name in servers(scope)) { console.error(\`MCP server \${name} already exists\`); process.exit(1); }`,
+      `  servers(scope)[name] = { type: "stdio", command: rest[dash + 1], args: rest.slice(dash + 2), env };`,
+      `} else if (a[0] === "mcp" && a[1] === "add-json") {`,
+      `  servers(a[3])[a[4]] = JSON.parse(a[5]);`,
+      `} else if (a[0] === "mcp" && a[1] === "remove") {`,
+      `  if (!(a[4] in servers(a[3]))) { console.error(\`No MCP server named \${a[4]}\`); process.exit(1); }`,
+      `  delete servers(a[3])[a[4]];`,
+      `} else if (a[0] === "plugin") {`,
+      `  // no-op`,
+      `} else {`,
+      `  console.error(\`unknown: \${a.join(" ")}\`);`,
+      `  process.exit(1);`,
+      `}`,
+      `writeFileSync(path, JSON.stringify(cfg, null, 2));`,
+    ].join("\n"),
+  );
+  if (IS_WIN) {
+    const cmdPath = join(toolsDir, "fake-claude.cmd");
+    writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    return cmdPath;
+  }
+  const shPath = join(toolsDir, "fake-claude");
+  writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o755 });
+  return shPath;
+}
+
+async function pickFreePort() {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const picked = await new Promise((resolvePort, rejectPort) => {
+      const srv = createNetServer();
+      srv.once("error", rejectPort);
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        const p = typeof addr === "object" && addr ? addr.port : 0;
+        srv.close(() => resolvePort(p));
+      });
+    });
+    if (picked > 0 && picked !== OWNER_PORT) return picked;
+  }
+  throw new Error("failed to allocate a free non-owner localhost port");
 }
 
 function stopNodeInHome(home) {
@@ -191,6 +266,22 @@ async function main() {
   mkdirSync(packDir, { recursive: true });
   const homesToClean = [];
   let fixtureServer;
+  let cleanedUp = false;
+  const cleanupAll = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (fixtureServer) {
+      try { fixtureServer.close(); } catch {}
+    }
+    for (const h of homesToClean) stopNodeInHome(h);
+    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  };
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.once(sig, () => {
+      cleanupAll();
+      process.exit(130);
+    });
+  }
 
   try {
     const npm10 = ensureNpm(10, args.npm10, toolsDir);
@@ -327,11 +418,14 @@ async function main() {
     await new Promise((r) => fixtureServer.listen(0, "127.0.0.1", r));
     const fixtureUrl = `http://127.0.0.1:${fixtureServer.address().port}/`;
 
-    const port = 17930 + (process.pid % 500);
+    const port = await pickFreePort();
+    assert.notEqual(port, OWNER_PORT, "gate node must never bind the owner's port");
+    const fakeClaude = makeFakeClaude(toolsDir);
     const liveEnv = cleanEnv(liveHome, {
       PATH: `${npmBinDir(livePrefix)}${IS_WIN ? ";" : ":"}${process.env.PATH || ""}`,
       UNBROWSE_PORT: String(port),
       UNBROWSE_NODE: `http://127.0.0.1:${port}`,
+      UNBROWSE_CLAUDE: fakeClaude,
     });
     const unbrowseLive = npmBinIn(livePrefix, "unbrowse");
 
@@ -382,9 +476,7 @@ async function main() {
 
     console.log(`NPM_INSTALL_GATE_OK platform=${platform}`);
   } finally {
-    if (fixtureServer) fixtureServer.close();
-    for (const h of homesToClean) stopNodeInHome(h);
-    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    cleanupAll();
   }
 }
 

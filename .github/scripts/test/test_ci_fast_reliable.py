@@ -84,10 +84,15 @@ class FastReliableCiTest(unittest.TestCase):
         self.assertIn("npm-install-linux", jobs)
         linux_runner = str(jobs["npm-install-linux"].get("runs-on", ""))
         self.assertIn("vars.CI_LINUX_LARGE", linux_runner, "Linux npm install gate must use CI_LINUX_LARGE failover")
-        cross = jobs.get("npm-install-cross-os")
-        self.assertIsNotNone(cross, "cross-OS macOS/Windows rows should be in npm-install-cross-os")
-        cross_if = str(cross.get("if", ""))
-        self.assertIn("GH_HOSTED_OS_ENABLED", cross_if, "cross-OS hosted runners must be opt-in while GitHub billing is locked")
+        self.assertIn("npm-install-macos", jobs, "macOS row runs on vars.MAC_RUNNER (Lewis's Mac)")
+        self.assertEqual(
+            jobs["npm-install-macos"].get("runs-on"),
+            "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'macos-15' }}",
+        )
+        self.assertIn("npm-install-windows", jobs, "Windows row is gated on vars.WINDOWS_RUNNER")
+        self.assertIn("vars.WINDOWS_RUNNER != ''", str(jobs["npm-install-windows"].get("if", "")))
+        self.assertEqual(jobs["npm-install-windows"].get("runs-on"), "${{ fromJSON(vars.WINDOWS_RUNNER) }}")
+        self.assertNotIn("npm-install-cross-os", jobs, "no unrouted GitHub-hosted cross-OS matrix")
 
     def test_pr_agent_checks_option_a_fast_and_residential_slice(self):
         doc = load("pr-agent-checks.yml")
