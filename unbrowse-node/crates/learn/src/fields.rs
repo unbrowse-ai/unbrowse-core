@@ -512,9 +512,7 @@ fn keys(path: &str) -> Vec<&str> {
 /// 11: a link of any length is a link, `-ies` words are their `-y` keys, highs and lows are a key's max and min, a word
 /// for a cost is measured by amounts, a name deep in a record is a part's, and a value the same in every record is the
 /// list's (2026-12-04, UNB-373).
-/// 12: a goal's `stars` matches `stargazer` keys such as `stargazerCount` (UNB-377), `headlines` matches `title` keys,
-/// and site navigation/menu/footer/breadcrumb lists are skipped when content lists exist and the goal does not ask for
-/// them (2026-12-05, UNB-378).
+/// 12: a goal's `stars` also matches `stargazer` keys such as `stargazerCount` (2026-12-05, UNB-377).
 pub const DEFAULTS_RULE: u32 = 12;
 
 /// Whether fields chosen as a route's defaults miss every list of records in an answer that has one: chosen before the
@@ -642,13 +640,12 @@ fn singular(w: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Words that name the same thing across goals and JSON keys: a goal's `highs`/`lows` are `max`/`min`, `stars`
-/// matches `stargazer` (`stargazerCount`, as `goal::Read::carries` already recognizes), and `headlines` matches `title`.
-const SAME_WORDS: [&[&str]; 4] = [
+/// Words that name the same thing across goals and JSON keys: a goal's `highs`/`lows` are `max`/`min`, and `stars`
+/// matches `stargazer` (`stargazerCount`, as `goal::Read::carries` already recognizes).
+const SAME_WORDS: [&[&str]; 3] = [
     &["high", "max", "maximum", "highest"],
     &["low", "min", "minimum", "lowest"],
     &["star", "stargazer"],
-    &["title", "headline"],
 ];
 
 /// Whether a key's word `key` names what a goal's word `word` asks for: the same word, plural or not, or one that names
@@ -680,46 +677,6 @@ fn menus_of(fields: &[Field], page: &url::Url) -> Vec<String> {
         .iter()
         .filter(|f| !records_of(&f.path).is_empty() && f.asking.as_deref().is_some_and(|e| asks_the_page_again(e, page)))
         .map(|f| records_of(&f.path).to_string())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Site-chrome list names (navigation bars, submenus, footers, breadcrumbs) that sit beside a page's real content
-/// lists in embedded framework state (`__NEXT_DATA__`, etc.). Excluded when the answer also carries non-chrome lists
-/// and the goal does not ask for navigation or menus.
-const CHROME_LIST_WORDS: [&str; 7] = ["navigation", "nav", "navbar", "menu", "submenu", "footer", "breadcrumb"];
-
-/// Lists of site chrome (navigation trees, menus, footers, breadcrumbs) in `fields`, skipped unless `goal_text` asks
-/// for them or no other list of records exists in the answer.
-fn chrome_menus_of(fields: &[Field], goal_text: &str) -> Vec<String> {
-    let goal_wants_chrome = goal_text
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .any(|w| CHROME_LIST_WORDS.contains(&singular(w).as_ref()));
-    if goal_wants_chrome {
-        return Vec::new();
-    }
-    let is_chrome = |list: &str| {
-        !list.is_empty()
-            && keys(list)
-                .iter()
-                .any(|k| name_words(k).iter().any(|w| CHROME_LIST_WORDS.contains(&singular(w).as_ref())))
-    };
-    let has_content_list = fields.iter().any(|f| {
-        let list = records_of(&f.path);
-        !list.is_empty() && f.kind != "empty" && f.kind != "object" && !is_chrome(list)
-    });
-    if !has_content_list {
-        return Vec::new();
-    }
-    let mut out: Vec<String> = fields
-        .iter()
-        .map(|f| records_of(&f.path))
-        .filter(|list| is_chrome(list))
-        .map(String::from)
         .collect();
     out.sort();
     out.dedup();
@@ -916,8 +873,7 @@ pub fn defaults(fields: &[Field], goal_text: &str, asked: &[String]) -> Vec<Stri
 pub fn defaults_on(fields: &[Field], goal_text: &str, asked: &[String], page: &str) -> Vec<String> {
     let wanted = goal::fields(goal_text);
     let asked: Vec<String> = asked.iter().map(|a| a.to_lowercase()).filter(|a| a.chars().count() >= 2).collect();
-    let mut menus = url::Url::parse(page).map(|p| menus_of(fields, &p)).unwrap_or_default();
-    menus.extend(chrome_menus_of(fields, goal_text));
+    let menus = url::Url::parse(page).map(|p| menus_of(fields, &p)).unwrap_or_default();
     let in_a_menu = |f: &Field| menus.iter().any(|m| f.path.starts_with(m.as_str()));
     // A record's field said again with markup added (`copies`) is that field, not another: it is no default unless the
     // goal asks for it by a word of its own. It says the search back, so it was kept ahead of the record's other fields.
@@ -2300,117 +2256,5 @@ mod tests {
             d.iter().any(|p| p.ends_with("stargazerCount")),
             "stargazerCount must be included in defaults for a stars goal: {d:?}"
         );
-    }
-
-    /// Regression for Steve's RC2 Windows report (4 Dec 2026, UNB-378): news pages with embedded site navigation
-    /// trees (`mainNavigation`, `hamburgerNavigation`, `subMenus`, `footer`) returned the site menu instead of the
-    /// actual news headlines.
-    #[test]
-    fn bbc_news_returns_headlines_instead_of_navigation_menu() {
-        let sub_menu = |slug: &str, title: &str| {
-            json!({
-                "id": format!("nav-{slug}"),
-                "title": title,
-                "slug": slug,
-                "path": format!("/news/{slug}"),
-                "subMenus": [
-                    { "id": format!("sub-{slug}-a"), "title": format!("{title} Top"), "slug": format!("{slug}-top"), "path": format!("/news/{slug}/top") },
-                    { "id": format!("sub-{slug}-b"), "title": format!("{title} Latest"), "slug": format!("{slug}-latest"), "path": format!("/news/{slug}/latest") }
-                ]
-            })
-        };
-        let bbc_like = json!({
-            "props": {
-                "pageProps": {
-                    "slug": ["news"],
-                    "pageKey": "@\"news\",",
-                    "navigation": {
-                        "mainNavigation": [
-                            { "id": "nav-home", "title": "Home", "slug": "home", "path": "/home", "subMenus": [] },
-                            { "id": "nav-news", "title": "News", "slug": "news", "path": "/news", "subMenus": [sub_menu("world", "World"), sub_menu("uk", "UK"), sub_menu("business", "Business")] },
-                            { "id": "nav-sport", "title": "Sport", "slug": "sport", "path": "/sport", "subMenus": [sub_menu("football", "Football")] }
-                        ],
-                        "hamburgerNavigation": [
-                            { "id": "ham-news", "title": "News", "slug": "news", "path": "/news", "subMenus": [sub_menu("science", "Science"), sub_menu("tech", "Tech")] }
-                        ],
-                        "footer": {
-                            "contentLinks": [
-                                { "title": "News", "path": "/news" },
-                                { "title": "Sport", "path": "/sport" },
-                                { "title": "Weather", "path": "/weather" }
-                            ]
-                        }
-                    },
-                    "page": {
-                        "@\"news\",": {
-                            "sections": [
-                                {
-                                    "type": "collection",
-                                    "title": "Top Stories",
-                                    "content": (0..6).map(|i| json!({
-                                        "title": format!("Breaking headline number {i} from international summit"),
-                                        "href": format!("/news/articles/story-{i}"),
-                                        "description": format!("Summary of breaking story number {i}"),
-                                        "metadata": { "type": "article", "subtype": "news" }
-                                    })).collect::<Vec<_>>()
-                                }
-                            ]
-                        }
-                    }
-                }
-            }
-        });
-        let all = paths(&bbc_like);
-        let d = defaults_on(&all, "get top news headlines", &["news".into()], "https://news.example/news");
-        assert!(
-            d.iter().any(|p| p.contains("sections[].content[].title")),
-            "news headlines must come from sections[].content[].title, not site navigation: {d:?}"
-        );
-        assert!(
-            d.iter().all(|p| !p.contains("navigation.") && !p.contains("footer.")),
-            "site navigation and footer links must not crowd out headlines: {d:?}"
-        );
-
-        // Second general news layout: headerNav + breadcrumbs + footerMenus beside articles[].
-        let general_news = json!({
-            "headerNav": [
-                { "title": "World", "url": "/world" },
-                { "title": "Economy", "url": "/economy" },
-                { "title": "Tech", "url": "/tech" }
-            ],
-            "breadcrumbs": [
-                { "title": "Home", "url": "/" },
-                { "title": "World", "url": "/world" }
-            ],
-            "footerMenus": [
-                { "title": "About", "url": "/about" },
-                { "title": "Privacy", "url": "/privacy" }
-            ],
-            "articles": (0..5).map(|i| json!({
-                "title": format!("Central bank policy update {i}"),
-                "url": format!("https://daily.example/articles/{i}"),
-                "summary": format!("Brief report on policy decision {i}")
-            })).collect::<Vec<_>>()
-        });
-        let d2 = defaults_on(&paths(&general_news), "list top headlines", &[], "https://daily.example/world");
-        assert!(d2.iter().any(|p| p == "articles[].title"), "expected articles[].title in {d2:?}");
-        assert!(
-            d2.iter().all(|p| !p.starts_with("headerNav") && !p.starts_with("breadcrumbs") && !p.starts_with("footerMenus")),
-            "navigation/breadcrumbs/footer must not appear in defaults: {d2:?}"
-        );
-
-        // Explicit navigation goal still returns navigation links, and a menu-only response (e.g. restaurant menu)
-        // keeps its menu list when no non-chrome list exists.
-        let nav_goal = defaults_on(&all, "list navigation menu links", &[], "https://news.example/news");
-        assert!(nav_goal.iter().any(|p| p.contains("navigation.")), "explicit navigation goal must keep navigation: {nav_goal:?}");
-        let restaurant = json!({
-            "menu": [
-                { "name": "Pad Thai", "price": "$12.00" },
-                { "name": "Green Curry", "price": "$14.00" },
-                { "name": "Mango Sticky Rice", "price": "$8.00" }
-            ]
-        });
-        let rest_d = defaults_on(&paths(&restaurant), "list dish names and prices", &[], "https://bistro.example/");
-        assert!(rest_d.iter().any(|p| p == "menu[].name") && rest_d.iter().any(|p| p == "menu[].price"), "menu-only payload must keep menu[]: {rest_d:?}");
     }
 }
