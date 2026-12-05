@@ -2090,20 +2090,11 @@ impl From<serde_json::Value> for WholeAnswer {
 
 /// Keeps a whole answer a reply was cut from, for its caller to read on the node's machine: the newest few only.
 fn keep_whole(route: &str, v: &serde_json::Value) -> Option<String> {
-    keep_whole_at(now_ms(), route, v)
-}
-
-/// `keep_whole` at the clock reading `ms`. Each file is named by the clock and this node's count of the answers it has
-/// kept, so the pages of one batch a route answers in the same millisecond each keep a file of their own, and the
-/// names still sort oldest first for the prune.
-fn keep_whole_at(ms: u64, route: &str, v: &serde_json::Value) -> Option<String> {
     const KEPT: usize = 20;
-    static WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = store::home().join("answers");
     unbrowse_files::private::dir_at(&dir).ok()?;
     let name: String = route.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect();
-    let n = WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1_000_000;
-    let path = dir.join(format!("{ms}-{n:06}-{name}.json"));
+    let path = dir.join(format!("{}-{name}.json", now_ms()));
     unbrowse_files::private::write(&path, &serde_json::to_vec(v).ok()?).ok()?;
     let mut old: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
     old.sort();
@@ -3349,20 +3340,6 @@ mod tests {
         let left = std::fs::read_dir(home.join("answers")).unwrap().flatten().count();
         assert_eq!(left, 20, "the newest twenty");
         assert!(!std::path::Path::new(&paths[0]).exists() && std::path::Path::new(&paths[23]).exists(), "the oldest went, the newest stays");
-    }
-
-    /// The pages of one batch a route answered in the same millisecond each keep their own whole answer: the file a cut
-    /// reply points to holds that reply's answer, never a later page's written over it.
-    #[test]
-    fn whole_answers_kept_in_one_millisecond_are_kept_apart() {
-        store::scratch_home("run-keep-whole-same-ms");
-        let paths: Vec<String> = (0..3).map(|i| keep_whole_at(1_796_385_004_700, "0a09e83bed8d048f", &serde_json::json!({ "page": i })).expect("kept")).collect();
-        let apart: std::collections::BTreeSet<&String> = paths.iter().collect();
-        assert_eq!(apart.len(), 3, "a file a page: {paths:?}");
-        for (i, p) in paths.iter().enumerate() {
-            let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
-            assert_eq!(kept["page"], i, "{p} holds its own page's answer");
-        }
     }
 
     /// A reply a do wraps (its `result` is a call's answer) that is over the ceiling is cut again, and its outcome
