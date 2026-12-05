@@ -179,6 +179,40 @@ pub fn plan_dev_buy(
     }
 }
 
+/// Plans a dev-buy using 2-write gas headroom (`approve(UNB)` + `launch`) when funded entirely with held UNB and
+/// 4-write gas headroom (`approve(USDC)` + `swapUsdcForUnb` + `approve(UNB)` + `launch`) only when a USDC -> UNB swap
+/// is required. Falls back to a UNB-only plan (2 writes) when remaining budget fits held UNB + 2 writes but not a
+/// 4-write swap sequence.
+pub fn plan_dev_buy_for_writes(
+    inputs: AutoStakeInputs,
+    budget: Option<f64>,
+    spent_micros: u64,
+    unb_only_gas_micros: u64,
+    swap_gas_micros: u64,
+) -> (AutoStakePlan, u64) {
+    let (with_swap, swap_charge) = plan_dev_buy(inputs, budget, spent_micros, swap_gas_micros);
+    if !with_swap.spend_unb.is_zero() {
+        if !with_swap.swap_usdc.is_zero() {
+            return (with_swap, swap_charge);
+        }
+        // Planned without a swap: re-plan with 2-write headroom if it still needs no swap, else charge 2 writes.
+        let (re_planned, re_charge) = plan_dev_buy(inputs, budget, spent_micros, unb_only_gas_micros);
+        if !re_planned.spend_unb.is_zero() && re_planned.swap_usdc.is_zero() {
+            return (re_planned, re_charge);
+        }
+        return (with_swap, swap_charge.saturating_sub(swap_gas_micros.saturating_sub(unb_only_gas_micros)));
+    }
+    if !inputs.held_unb.is_zero() {
+        let mut unb_only = inputs;
+        unb_only.wallet_usdc = U256::ZERO;
+        let (plan, charge) = plan_dev_buy(unb_only, budget, spent_micros, unb_only_gas_micros);
+        if !plan.spend_unb.is_zero() {
+            return (plan, charge);
+        }
+    }
+    (with_swap, swap_charge)
+}
+
 /// Strictly reads today's listing spend from `path` (a corrupt file fails closed rather than resetting to 0).
 pub fn spent_today_in(path: &Path, day: u64) -> Result<ListingSpend, String> {
     Ok(store::read_json_strict::<ListingSpend>(path, &unbrowse_files::LISTING_SPEND)?.on(day))
@@ -326,18 +360,18 @@ pub fn dev_buy_gas_hook(
     }
 }
 
-/// Estimates conservative live-chain gas headroom in micro-USDC for a dev-buy sequence (`approve(USDC)` +
-/// `swapUsdcForUnb` + `approve(UNB)` + `launch` = 4 writes). Returns `0` on the devnet where gas is not real USDC.
-pub async fn estimate_dev_buy_gas_micros() -> u64 {
-    if chain::live().is_none() {
+/// Estimates conservative live-chain gas headroom in micro-USDC for `writes` on-chain transactions (e.g. 2 for a
+/// UNB-only dev-buy, 3 for `stake_units` approve+stake+reset, 4 for a swap+launch dev-buy). Returns `0` on devnet.
+pub async fn estimate_writes_gas_micros(writes: u64) -> u64 {
+    if writes == 0 || chain::live().is_none() {
         return 0;
     }
     let p = alloy::providers::ProviderBuilder::new().connect_http(chain::url());
     let Ok(price) = chain::gas_price(&p).await else {
-        // Fail conservatively with $0.10 headroom if gas price cannot be read.
-        return 100_000;
+        // Fail conservatively with $0.025 per write ($0.10 for 4 writes) if gas price cannot be read.
+        return 25_000u64.saturating_mul(writes);
     };
-    let est_wei = U256::from(price).saturating_mul(U256::from(chain::WRITE_GAS)).saturating_mul(U256::from(4u64));
+    let est_wei = U256::from(price).saturating_mul(U256::from(chain::WRITE_GAS)).saturating_mul(U256::from(writes));
     gas_wei_to_micros(est_wei)
 }
 
@@ -353,34 +387,49 @@ pub fn dev_buy_total_gas_cap_wei(live: bool, budget: Option<f64>, spent_before_m
     micros_to_gas_wei(rem.saturating_sub(principal_micros))
 }
 
-async fn within_listing_gas_budget_on<T, F>(path: PathBuf, day: u64, budget: Option<f64>, work: F) -> Result<T, String>
+async fn within_listing_gas_budget_on<T, F>(
+    path: PathBuf,
+    day: u64,
+    budget: Option<f64>,
+    min_headroom_micros: u64,
+    work: F,
+) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>>,
 {
-    let spent = {
+    let (cap_wei, initial_hold) = {
         let _one = LEDGER.lock().map_err(|e| e.to_string())?;
-        spent_today_in(&path, day)?
-    };
-    let cap_wei = match budget {
-        Some(b) => {
-            let rem = remaining_micros(Some(b), spent.spent_micros).unwrap_or(0);
-            if rem == 0 {
-                return Err(budget_reached_error(b, spent.spent_micros));
+        let spent = spent_today_in(&path, day)?;
+        let cap_wei = match budget {
+            Some(b) => {
+                let rem = remaining_micros(Some(b), spent.spent_micros).unwrap_or(0);
+                if rem == 0 || rem < min_headroom_micros {
+                    return Err(budget_reached_error(b, spent.spent_micros));
+                }
+                micros_to_gas_wei(rem)
             }
-            micros_to_gas_wei(rem)
-        }
-        None => U256::MAX,
+            None => U256::MAX,
+        };
+        let hold = if min_headroom_micros > 0 && budget.is_some() {
+            ListingHold::reserve_on(path.clone(), day, min_headroom_micros, budget)?
+        } else {
+            ListingHold::empty_on(path.clone(), day)
+        };
+        (cap_wei, hold)
     };
-    let hold: SharedListingHold = std::sync::Arc::new(std::sync::Mutex::new(Some(ListingHold::empty_on(path.clone(), day))));
+    let hold: SharedListingHold = std::sync::Arc::new(std::sync::Mutex::new(Some(initial_hold)));
     let hold_for_hook = hold.clone();
+    let mut seen_gas_wei = U256::ZERO;
     let (res, gas_spent) = rpc::within_budget_checked(
         cap_wei,
         move |most| {
-            let need = gas_wei_to_micros(most);
+            let next_gas_wei = seen_gas_wei.saturating_add(most);
+            let need = gas_wei_to_micros(next_gas_wei);
             let mut guard = hold_for_hook.lock().map_err(|e| e.to_string())?;
             if let Some(h) = guard.as_mut() {
-                h.reserve_more(need, budget)?;
+                h.ensure_reserved(need, budget)?;
             }
+            seen_gas_wei = next_gas_wei;
             Ok(())
         },
         work,
@@ -425,11 +474,23 @@ pub async fn within_listing_gas_budget<T, F>(work: F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>>,
 {
+    within_listing_gas_budget_for_writes(0, work).await
+}
+
+/// Like [`within_listing_gas_budget`], but when an opt-in daily listing budget is set and `min_writes > 0`, atomically
+/// pre-reserves upfront gas headroom for `min_writes` transactions BEFORE starting `work` so multi-write sequences like
+/// `stake_units` (`approve_coin` + `stake` + worst-case `allowance_after` reset = 3 writes) refuse cleanly before
+/// approving rather than stranding a live allowance under a tight cap.
+pub async fn within_listing_gas_budget_for_writes<T, F>(min_writes: u64, work: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
     if chain::live().is_none() {
         return work.await;
     }
     let budget = store::load_settings().listing_budget();
-    within_listing_gas_budget_on(spend_path(), today_day(), budget, work).await
+    let min_headroom = if budget.is_some() && min_writes > 0 { estimate_writes_gas_micros(min_writes).await } else { 0 };
+    within_listing_gas_budget_on(spend_path(), today_day(), budget, min_headroom, work).await
 }
 
 /// Whether this node should spend upfront gas/USDC on eager `Listings.show` + `coin.dev-buy` for a listing right now.
@@ -458,8 +519,9 @@ pub async fn wallet_can_fund_upfront_listing(chain: &chain::Chain, keys: &(dyn K
     let Ok(inputs) = chain::coins::auto_stake_inputs(chain, keys, s.coin_dev_buy_bps).await else {
         return false;
     };
-    let gas_headroom = estimate_dev_buy_gas_micros().await;
-    let (plan, _) = plan_dev_buy(inputs, budget, spent.spent_micros, gas_headroom);
+    let two_writes_gas = estimate_writes_gas_micros(2).await;
+    let four_writes_gas = two_writes_gas.saturating_mul(2);
+    let (plan, _) = plan_dev_buy_for_writes(inputs, budget, spent.spent_micros, two_writes_gas, four_writes_gas);
     !plan.spend_unb.is_zero()
 }
 
@@ -636,7 +698,7 @@ mod tests {
 
         // 2) Funded backlog ($1.00 left, batch costs $0.06 > old $0.05 estimate) succeeds without stalling.
         let path_batch = home.join("arc-mainnet/batch-funded.json");
-        within_listing_gas_budget_on(path_batch.clone(), day, Some(1.0), async {
+        within_listing_gas_budget_on(path_batch.clone(), day, Some(1.0), 0, async {
             rpc::take_sub_budget(micros_to_gas_wei(60_000))?;
             Ok(())
         })
@@ -644,9 +706,51 @@ mod tests {
         .expect("funded $0.06 batch must not be choked by a smaller estimate");
         assert_eq!(spent_today_in(&path_batch, day).unwrap().spent_micros, 60_000);
 
+        // 2b) Multi-write sequence requiring 3-write upfront headroom ($0.06 for approve+stake+reset) refuses BEFORE
+        //     executing `work` (never sending approve) when only $0.04 remains, and reconciles to actual gas when funded.
+        let path_stake = home.join("arc-mainnet/stake-tight.json");
+        let mut ran_work = false;
+        let tight_err = within_listing_gas_budget_on(path_stake.clone(), day, Some(0.04), 60_000, async {
+            ran_work = true;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(!ran_work, "tight cap must refuse before sending approve_coin so no allowance is stranded");
+        assert!(stopped_for_budget(&tight_err));
+        assert_eq!(spent_today_in(&path_stake, day).unwrap().spent_micros, 0);
+
+        within_listing_gas_budget_on(path_stake.clone(), day, Some(0.10), 60_000, async {
+            rpc::take_sub_budget(micros_to_gas_wei(20_000))?;
+            rpc::take_sub_budget(micros_to_gas_wei(20_000))?;
+            Ok(())
+        })
+        .await
+        .expect("funded 3-write headroom succeeds and reconciles down to 2 actual writes");
+        assert_eq!(spent_today_in(&path_stake, day).unwrap().spent_micros, 40_000);
+
+        // 2c) UNB-only dev-buy is charged 2-write headroom ($0.04), not 4-write swap headroom ($0.08): with $0.06
+        //     remaining and held UNB, an affordable $0.02 UNB-only dev-buy still proceeds (`swap_usdc == 0`).
+        let unb_funded = sample_inputs(2_000, 0); // 2000 UNB = $2 -> 1% = $0.02
+        let (p_unb, c_unb) = plan_dev_buy_for_writes(unb_funded, Some(0.06), 0, 40_000, 80_000);
+        assert!(!p_unb.spend_unb.is_zero() && p_unb.swap_usdc.is_zero(), "UNB-only dev-buy must not be charged 4-write swap headroom");
+        assert!((40_000..=60_000).contains(&c_unb), "UNB-only charge fits $0.06 cap with 2-write headroom: {c_unb}");
+        // Mixed wallet with enough UNB for a capped UNB-only dev-buy also falls back to 2-write UNB-only under $0.06 cap.
+        let mixed = sample_inputs(2_000, 500);
+        let (p_mixed, c_mixed) = plan_dev_buy_for_writes(mixed, Some(0.06), 0, 40_000, 80_000);
+        assert!(!p_mixed.spend_unb.is_zero() && p_mixed.swap_usdc.is_zero() && c_mixed <= 60_000);
+        // Wallet holding enough UNB to cover 1% of (UNB + USDC) without swapping keeps full 1% sizing at 2-write gas.
+        let rich_unb = sample_inputs(10_000, 100); // $10 UNB + $99.75 spendable -> 1% ≈ $1.0975 covered by $10 UNB
+        let (p_rich, c_rich) = plan_dev_buy_for_writes(rich_unb, None, 0, 40_000, 80_000);
+        assert!(p_rich.swap_usdc.is_zero() && c_rich > 1_000_000 && c_rich < 1_160_000, "full 1% UNB sizing + 2w gas: {c_rich}");
+        // Pure USDC wallet that genuinely needs a swap still requires 4-write headroom ($0.08 > $0.06 -> zero plan).
+        let usdc_only = sample_inputs(0, 500);
+        let (p_usdc, c_usdc) = plan_dev_buy_for_writes(usdc_only, Some(0.06), 0, 40_000, 80_000);
+        assert!(p_usdc.spend_unb.is_zero() && c_usdc == 0);
+
         // 3) Uncapped gas write on a missing or prior-day ledger records today's spend so enabling a cap later sees it.
         let path_uncapped = home.join("arc-mainnet/uncapped-fresh.json");
-        within_listing_gas_budget_on(path_uncapped.clone(), day, None, async {
+        within_listing_gas_budget_on(path_uncapped.clone(), day, None, 0, async {
             rpc::take_sub_budget(micros_to_gas_wei(35_000))?;
             Ok(())
         })
