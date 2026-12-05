@@ -209,6 +209,7 @@ def _pr_ctx(head_ref: str, *, same_repo: bool = True, draft: bool = False, base_
         "github.event.workflow_run.conclusion": "",
         "github.event.workflow_run.name": "",
         "vars.OPENCODE_STEWARD": "on",
+        "vars.GH_HOSTED_OS_ENABLED": "false",
     }
 
 
@@ -232,6 +233,7 @@ def _workflow_run_ctx(head_branch: str, *, conclusion: str = "success", name: st
         "github.event.workflow_run.conclusion": conclusion,
         "github.event.workflow_run.name": name,
         "vars.OPENCODE_STEWARD": "on",
+        "vars.GH_HOSTED_OS_ENABLED": "false",
     }
 
 
@@ -247,13 +249,16 @@ class RevertCiSkipsAllTest(unittest.TestCase):
     def test_every_pull_request_workflow_skips_every_job_on_revert_branch(self):
         checked = []
         revert_ctx = _pr_ctx("revert/0123456789ab")
-        normal_ctx = _pr_ctx("fix/normal-change")
         for path in sorted(WORKFLOWS.glob("*.y*ml")):
             doc = _load(path)
             if "pull_request" not in _triggers(doc):
                 continue
             if path.name in KEEP_ON_REVERT_PR:
                 continue
+            pr_trigger = (doc.get("on") or {}).get("pull_request")
+            pr_branches = (pr_trigger.get("branches") or []) if isinstance(pr_trigger, dict) else []
+            target_branch = "staging" if (not pr_branches or "staging" in pr_branches) else pr_branches[0]
+            normal_ctx = _pr_ctx("fix/normal-change", base_ref=target_branch)
             checked.append(path.name)
             jobs = doc.get("jobs") or {}
             self.assertTrue(jobs, path.name)

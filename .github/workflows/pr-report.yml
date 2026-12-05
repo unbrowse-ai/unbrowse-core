@@ -14,7 +14,7 @@ name: PR report
 
 on:
   workflow_run:
-    workflows: ["PR agent checks", "PR check (no credential)", "CI", "Coverage", "Promotion gate", "QA", "Gate bank", "Bank"]
+    workflows: ["PR agent checks", "PR check (no credential)", "CI", "Coverage"]
     types: [completed]
   workflow_dispatch:
     inputs:
