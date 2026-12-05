@@ -3967,6 +3967,19 @@ mod held_tests {
         let events = stream.own_json().expect("the stream's events");
         assert_eq!(answer_shape(&stream, &[]), Some(shape(&events)));
         assert_eq!(stream.json_body_like(None), Some(events));
+        // A query-parameterised script feed is read the same at learn and call time too (5 Dec 2026 benchmark rerun, T06, UNB-384).
+        let mut feed = exchange(
+            "GET",
+            "https://links.shop.example/d.js?q=desk",
+            None,
+            vec![("content-type", "application/x-javascript")],
+            &format!("App.pageLayout.load('d', {answer});"),
+        );
+        feed.resource_type = Some("Script".into());
+        feed.response_mime = "application/x-javascript".into();
+        let feed_json = feed.own_json().expect("the script feed's JSON");
+        assert_eq!(answer_shape(&feed, &[]), Some(shape(&feed_json)));
+        assert_eq!(feed.json_body_like(Some(&shape(&feed_json))), Some(feed_json));
     }
 
     /// A page's answer is what the learner judged it by: the state it embeds when that holds what the page shows, else
