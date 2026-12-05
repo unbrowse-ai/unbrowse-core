@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOWS = ["qa.yml", "pr-agent-checks.yml", "gate-bank.yml", "bank.yml"]
+WORKFLOWS = ["qa.yml", "pr-agent-checks.yml", "gate-bank.yml", "bank.yml", "npm-install-gate.yml"]
 # A job reaches the Mac through the workflow's `place` job (UNB-166): `place_jobs.py qa=mac ...` names it, and its
 # runs-on reads `needs.place.outputs.qa`. `slice=mac-only` is a job that runs on the Mac and nowhere else (the gate
 # bank's slice; Lewis, 28 Nov 2026).
@@ -26,17 +26,22 @@ def jobs(text):
     for line in body.splitlines():
         if re.match(r"^  [A-Za-z_][\w-]*:\s*$", line):
             job, step = line.strip()[:-1], None
-            found[job] = {"runs_on": "", "steps": []}
+            found[job] = {"runs_on": "", "matrix": [], "steps": []}
         elif job is None:
             continue
         elif line.startswith("    runs-on:"):
             found[job]["runs_on"] = line
+        elif step is None and re.match(r"^          - .*runner:", line):
+            found[job]["matrix"].append(line)
         elif re.match(r"^      - ", line):
             step = [line]
             found[job]["steps"].append(step)
         elif step is not None and line.startswith("        "):
             step.append(line)
-    return {name: {"runs_on": j["runs_on"], "steps": ["\n".join(s) for s in j["steps"]]} for name, j in found.items()}
+    return {
+        name: {"runs_on": j["runs_on"], "matrix": "\n".join(j["matrix"]), "steps": ["\n".join(s) for s in j["steps"]]}
+        for name, j in found.items()
+    }
 
 
 def may_run_on_the_mac(text):
@@ -49,7 +54,7 @@ def may_run_on_the_mac(text):
         out = re.search(r"needs\.place\.outputs\.(\w+)", j["runs_on"])
         # A matrix of shards reads `outputs[format('qa{0}', matrix.shard)]`: any qa<n> placed on the Mac (UNB-235).
         shard = re.search(r"needs\.place\.outputs\[format\('(\w+)\{0\}'", j["runs_on"])
-        if "MAC_RUNNER" in j["runs_on"] or (out and out.group(1) in placed) or (
+        if "MAC_RUNNER" in j["runs_on"] or "MAC_RUNNER" in j["matrix"] or (out and out.group(1) in placed) or (
                 shard and any(re.fullmatch(re.escape(shard.group(1)) + r"\d+", name) for name in placed)):
             found.add(job)
     return found
@@ -86,7 +91,10 @@ class MacRunner(unittest.TestCase):
         self.assertGreaterEqual(checked, 2, "the jobs that can run on the Mac were found")
 
     def test_no_qa_job_or_script_talks_to_the_owners_port(self):
-        for path in [ROOT / ".github/workflows" / n for n in WORKFLOWS] + [ROOT / ".github/qa/start-node.sh"]:
+        for path in [ROOT / ".github/workflows" / n for n in WORKFLOWS] + [
+            ROOT / ".github/qa/start-node.sh",
+            ROOT / ".github/scripts/npm-install-gate.mjs",
+        ]:
             with self.subTest(path=path.name):
                 lines = [line for line in path.read_text().splitlines() if not line.strip().startswith("#")]
                 self.assertEqual([line.strip() for line in lines if "127.0.0.1:7788" in line], [])

@@ -12,6 +12,7 @@ SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "claude-credential.sh"
 # A stand-in for the CLI: a token starting "good" answers, any other refuses the way a spent weekly limit does.
 FAKE = """#!/bin/sh
 echo "$CLAUDE_CODE_OAUTH_TOKEN" >> "@ASKED@"
+echo "---ASK---" >> "@SEEN@"
 env >> "@SEEN@"
 case "$CLAUDE_CODE_OAUTH_TOKEN" in
   good*) echo '{"is_error":false,"result":"ok"}' ;;
@@ -79,7 +80,7 @@ class ClaudeCredential(unittest.TestCase):
 
     def test_the_cli_is_given_the_one_token_it_is_asked_with_and_nothing_else(self):
         self.pick(["A", "B"], A="spent-first", B="good-second", OTHER="unrelated-step-secret")
-        asks = self.seen.split("PATH=")[1:]
+        asks = self.seen.split("---ASK---\n")[1:]
         self.assertEqual(len(asks), 2)
         self.assertIn("CLAUDE_CODE_OAUTH_TOKEN=spent-first", asks[0])
         self.assertNotIn("good-second", asks[0])

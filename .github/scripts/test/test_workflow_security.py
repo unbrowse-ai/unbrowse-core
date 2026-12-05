@@ -69,6 +69,8 @@ HOSTED = re.compile(r"^(boat(-(small|large|xlarge))?(/[^\s]+)*|ubuntu-[\d.]+(-ar
 ROUTED_LINUX = re.compile(
     r"^\$\{\{ fromJSON\(\(github\.repository == 'unbrowse-ai/unbrowse-core' && vars\.CI_LINUX_(SMALL|MEDIUM|LARGE)\) \|\| '\"(boat-small|boat|boat-large)\"'\) \}\}$"
 )
+ROUTED_MAC = "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'macos-15' }}"
+OPT_IN_WINDOWS = "${{ fromJSON(vars.WINDOWS_RUNNER) }}"
 HOSTED_OR_ROUTED = re.compile(f"(?:{HOSTED.pattern})|(?:{ROUTED_LINUX.pattern})")
 # Environments holding the keys that sign what users install, or publish it.
 SHIP_ENVIRONMENTS = {"release", "targets-cosign"}
@@ -915,11 +917,11 @@ class WorkflowSecurityTest(unittest.TestCase):
                 continue
             for name, job in (doc.get("jobs") or {}).items():
                 runners = _runners(job)
-                if not any(_on_the_pool(r) for r in runners):
+                if not any(_on_the_pool(r) or str(r) in (ROUTED_MAC, OPT_IN_WINDOWS) for r in runners):
                     continue
                 checked += 1
                 where = f"{path.name}:{name}"
-                if not PLACED.match(str(job.get("runs-on"))):
+                if not PLACED.match(str(job.get("runs-on"))) and str(job.get("runs-on")) != OPT_IN_WINDOWS:
                     self.assertNotIn("${{", str(job.get("runs-on")).replace("${{ matrix.runner }}", ""), f"{where}: a runs-on expression this test can't read")
                 cond = str(job.get("if", ""))
                 self.assertTrue(_opens_with(cond, SAME_REPO_GUARD) or _opens_with(cond, PR_GUARD), f"{where}: its `if` opens with the same-repository guard")
@@ -958,6 +960,10 @@ class WorkflowSecurityTest(unittest.TestCase):
                         self.assertIn("place", [needs] if isinstance(needs, str) else needs, f"{where}: needs place")
                     elif _by_hand_on_the_pool(job, runner):
                         by_hand += 1
+                    elif str(runner) == ROUTED_MAC:
+                        pass
+                    elif str(runner) == OPT_IN_WINDOWS and "vars.WINDOWS_RUNNER != ''" in str(job.get("if", "")):
+                        pass
                     else:
                         self.assertRegex(str(runner), HOSTED_OR_ROUTED, f"{where} runs on {runner}, which has no fallback")
             if "place" in jobs:
@@ -1170,15 +1176,16 @@ class WorkflowSecurityTest(unittest.TestCase):
 
     def test_no_regular_ci_or_gate_uses_raw_github_runners(self):
         # Lewis, 30 Nov 2026: "is it using any github actions raw? because thats gonna cost us money can you replace
-        # all with boat?" Only cross-OS release packaging/device-test jobs (macOS dmg, Windows exe, Linux arm64) in
-        # release.yml and installers-device-test.yml may use raw GitHub-hosted runners.
+        # all with boat?" and 5 Dec 2026 (UNB-343): "find a way to do it without paying - i dont have enough for now".
+        # No job may name a raw macos-* or windows-* GitHub-hosted runner; Mac jobs route through vars.MAC_RUNNER,
+        # Windows jobs run only when vars.WINDOWS_RUNNER is set, and only OIDC metadata publish in release.yml /
+        # updates.yml may name ubuntu-24.04.
         import importlib.util
         spec = importlib.util.spec_from_file_location("place_jobs", ROOT / ".github/scripts/place_jobs.py")
         place_jobs = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(place_jobs)
         for kind, fb in place_jobs.FALLBACK.items():
             self.assertTrue(fb == "boat" or fb.startswith("boat-"), f"FALLBACK[{kind}]={fb} uses raw GitHub runner")
-        cross_os_only = {"release.yml", "installers-device-test.yml", "npm-install-gate.yml"}
         oidc_only = {"release.yml", "updates.yml"}
         raw_gh = re.compile(r"^(ubuntu-|macos-|windows-)")
         offenders = []
@@ -1189,11 +1196,9 @@ class WorkflowSecurityTest(unittest.TestCase):
                 for runner in _runners(job):
                     r = str(runner)
                     if raw_gh.match(r):
-                        if r.startswith("ubuntu-24.04"):
-                            if not (path.name in oidc_only and is_oidc):
-                                offenders.append(f"{path.name}:{name}={r}")
-                        elif path.name not in cross_os_only:
-                            offenders.append(f"{path.name}:{name}={r}")
+                        if r.startswith("ubuntu-24.04") and path.name in oidc_only and is_oidc:
+                            continue
+                        offenders.append(f"{path.name}:{name}={r}")
         gate_text = (ROOT / ".github/workflows/gate-bank.yml").read_text()
         self.assertNotIn("vars.GATE_1K_RUNNER || 'macos-15'", gate_text)
         self.assertEqual(offenders, [], f"jobs still on raw GitHub-hosted runners: {offenders}")
@@ -1260,9 +1265,10 @@ class WorkflowSecurityTest(unittest.TestCase):
             self.assertEqual(doc["jobs"]["dashboard"]["uses"], "./.github/workflows/dashboard-post.yml", name)
             self.assertEqual(doc["jobs"]["dashboard"]["permissions"], {"actions": "read", "contents": "read"}, name)
 
-    def test_npm_install_gate_runs_on_pr_into_staging_across_linux_macos_and_windows(self):
-        # 4 Dec 2026 fresh-install benchmark (UNB-374): npm install -g unbrowse must be gated on PRs into staging
-        # across Linux (Boat), macOS (GitHub-hosted), and Windows (GitHub-hosted) with no secrets or local pool.
+    def test_npm_install_gate_and_device_test_use_billing_free_runners_and_skip_windows_when_unset(self):
+        # 5 Dec 2026 (UNB-343): npm install gate runs Linux via CI_LINUX_LARGE (Boat/Steam failover), macOS on
+        # vars.MAC_RUNNER (Lewis's Mac, falling back to macos-15 only when unset), and Windows only when
+        # vars.WINDOWS_RUNNER is set (otherwise skipped with a summary note, never faking a pass).
         gate_path = ROOT / ".github/workflows/npm-install-gate.yml"
         self.assertTrue(gate_path.is_file(), "missing .github/workflows/npm-install-gate.yml")
         text = gate_path.read_text()
@@ -1273,12 +1279,48 @@ class WorkflowSecurityTest(unittest.TestCase):
         self.assertIn("staging", pr_branches)
         self.assertNotIn("secrets.", text, "npm install gate holds no secrets")
         self.assertEqual(doc.get("permissions"), {})
-        runners = [str(r) for job in (doc.get("jobs") or {}).values() for r in _runners(job)]
-        self.assertTrue(any(r.startswith("boat") or bool(ROUTED_LINUX.match(r)) for r in runners), f"expected Linux on Boat/routed: {runners}")
-        self.assertTrue(any(r.startswith("macos-") for r in runners), f"expected macOS GitHub runner: {runners}")
-        self.assertTrue(any(r.startswith("windows-") for r in runners), f"expected Windows GitHub runner: {runners}")
-        for r in runners:
-            self.assertFalse(_on_the_pool(r), f"npm install gate must not run on local pool: {r}")
+        jobs = doc.get("jobs") or {}
+        self.assertIn("scope", jobs)
+        self.assertIn("npm-install-linux", jobs)
+        self.assertIn("npm-install-macos", jobs)
+        self.assertIn("npm-install-windows", jobs)
+        self.assertNotIn("npm-install-cross-os", jobs, "hosted cross-OS matrix replaced by MAC_RUNNER + opt-in WINDOWS_RUNNER")
+
+        self.assertRegex(str(jobs["scope"].get("runs-on", "")), ROUTED_LINUX)
+        self.assertRegex(str(jobs["npm-install-linux"].get("runs-on", "")), ROUTED_LINUX)
+        self.assertEqual(jobs["npm-install-macos"].get("runs-on"), ROUTED_MAC)
+
+        win_job = jobs["npm-install-windows"]
+        self.assertEqual(win_job.get("name"), "npm install (win32-x64)")
+        self.assertEqual(win_job.get("runs-on"), OPT_IN_WINDOWS)
+        self.assertIn("vars.WINDOWS_RUNNER != ''", str(win_job.get("if", "")))
+        self.assertIn("npm-install-gate.mjs", yaml.safe_dump(win_job.get("steps") or []), "Windows job must run real checks when WINDOWS_RUNNER is set")
+
+        summary_steps = [s for s in (jobs["npm-install-linux"].get("steps") or []) if "GITHUB_STEP_SUMMARY" in str(s.get("run", ""))]
+        self.assertTrue(summary_steps, "npm-install-linux must write a job summary note when WINDOWS_RUNNER is unset")
+        self.assertIn("vars.WINDOWS_RUNNER == ''", str(summary_steps[0].get("if", "")))
+        self.assertIn("no free Windows runner exists", str(summary_steps[0].get("run", "")))
+
+        dev_path = ROOT / ".github/workflows/installers-device-test.yml"
+        dev_doc = yaml.safe_load(dev_path.read_text())
+        dev_jobs = dev_doc.get("jobs") or {}
+        self.assertIn("device", dev_jobs)
+        self.assertIn("device-windows", dev_jobs)
+        dev_rows = {row["os"]: row["runner"] for row in dev_jobs["device"]["strategy"]["matrix"]["include"]}
+        self.assertEqual(set(dev_rows), {"macos", "linux"})
+        self.assertEqual(dev_rows["macos"], ROUTED_MAC)
+        self.assertEqual(dev_rows["linux"], "boat-small")
+
+        dev_win = dev_jobs["device-windows"]
+        self.assertEqual(dev_win.get("name"), "Device (windows)")
+        self.assertEqual(dev_win.get("runs-on"), OPT_IN_WINDOWS)
+        self.assertEqual(str(dev_win.get("if", "")).strip(), "${{ vars.WINDOWS_RUNNER != '' }}")
+        self.assertIn("installer-device-test.sh", yaml.safe_dump(dev_win.get("steps") or []))
+
+        dev_summary = [s for s in (dev_jobs["device"].get("steps") or []) if "GITHUB_STEP_SUMMARY" in str(s.get("run", ""))]
+        self.assertTrue(dev_summary, "installers-device-test.yml must write a job summary note when WINDOWS_RUNNER is unset")
+        self.assertIn("vars.WINDOWS_RUNNER == ''", str(dev_summary[0].get("if", "")))
+        self.assertIn("no free Windows runner exists", str(dev_summary[0].get("run", "")))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -106,6 +107,7 @@ function cleanEnv(home, extra = {}) {
     "UNBROWSE_NODE",
     "UNBROWSE_HOME",
     "UNBROWSE_PORT",
+    "UNBROWSE_CLAUDE",
     "CLAUDE_CONFIG_DIR",
     "UNBROWSE_CONFIG_DIR",
   ]) {
@@ -126,6 +128,7 @@ function cleanEnv(home, extra = {}) {
     UNBROWSE_ROOT_KEY_FILE: "1",
     UNBROWSE_SYSTEM_BROWSERS: "0",
     UNBROWSE_HEADLESS: "1",
+    UNBROWSE_CLAUDE: "none",
     npm_config_cache: join(home, ".npm-cache"),
     npm_config_update_notifier: "false",
     npm_config_fund: "false",
@@ -147,6 +150,24 @@ function ensureNpm(major, explicit, toolsDir) {
   const bin = IS_WIN ? join(dir, "node_modules", ".bin", "npm.cmd") : join(dir, "node_modules", ".bin", "npm");
   assert.ok(existsSync(bin), `missing npm@${version} bin at ${bin}`);
   return bin;
+}
+
+const OWNER_PORT = 7788;
+
+async function pickFreePort() {
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const picked = await new Promise((resolvePort, rejectPort) => {
+      const srv = createNetServer();
+      srv.once("error", rejectPort);
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        const p = typeof addr === "object" && addr ? addr.port : 0;
+        srv.close(() => resolvePort(p));
+      });
+    });
+    if (picked > 0 && picked !== OWNER_PORT) return picked;
+  }
+  throw new Error("failed to allocate a free non-owner localhost port");
 }
 
 function stopNodeInHome(home) {
@@ -191,6 +212,22 @@ async function main() {
   mkdirSync(packDir, { recursive: true });
   const homesToClean = [];
   let fixtureServer;
+  let cleanedUp = false;
+  const cleanupAll = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (fixtureServer) {
+      try { fixtureServer.close(); } catch {}
+    }
+    for (const h of homesToClean) stopNodeInHome(h);
+    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  };
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    process.once(sig, () => {
+      cleanupAll();
+      process.exit(130);
+    });
+  }
 
   try {
     const npm10 = ensureNpm(10, args.npm10, toolsDir);
@@ -327,7 +364,8 @@ async function main() {
     await new Promise((r) => fixtureServer.listen(0, "127.0.0.1", r));
     const fixtureUrl = `http://127.0.0.1:${fixtureServer.address().port}/`;
 
-    const port = 17930 + (process.pid % 500);
+    const port = await pickFreePort();
+    assert.notEqual(port, OWNER_PORT, "gate node must never bind the owner's port");
     const liveEnv = cleanEnv(liveHome, {
       PATH: `${npmBinDir(livePrefix)}${IS_WIN ? ";" : ":"}${process.env.PATH || ""}`,
       UNBROWSE_PORT: String(port),
@@ -382,9 +420,7 @@ async function main() {
 
     console.log(`NPM_INSTALL_GATE_OK platform=${platform}`);
   } finally {
-    if (fixtureServer) fixtureServer.close();
-    for (const h of homesToClean) stopNodeInHome(h);
-    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    cleanupAll();
   }
 }
 

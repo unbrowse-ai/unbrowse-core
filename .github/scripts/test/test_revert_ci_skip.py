@@ -210,6 +210,7 @@ def _pr_ctx(head_ref: str, *, same_repo: bool = True, draft: bool = False, base_
         "github.event.workflow_run.name": "",
         "vars.OPENCODE_STEWARD": "on",
         "vars.GH_HOSTED_OS_ENABLED": "false",
+        "vars.WINDOWS_RUNNER": "",
     }
 
 
@@ -234,6 +235,7 @@ def _workflow_run_ctx(head_branch: str, *, conclusion: str = "success", name: st
         "github.event.workflow_run.name": name,
         "vars.OPENCODE_STEWARD": "on",
         "vars.GH_HOSTED_OS_ENABLED": "false",
+        "vars.WINDOWS_RUNNER": "",
     }
 
 
@@ -340,6 +342,21 @@ class RevertCiSkipsAllTest(unittest.TestCase):
         self.assertTrue(
             eval_if("(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)", revert_ctx)
         )
+
+    def test_windows_opt_in_job_skips_when_unset_and_respects_revert_and_fork_guards_when_set(self):
+        doc = _load(WORKFLOWS / "npm-install-gate.yml")
+        self.assertIn("npm-install-windows", doc.get("jobs") or {})
+        cond = doc["jobs"]["npm-install-windows"].get("if")
+        # Default (WINDOWS_RUNNER unset): skipped on both PRs and staging dispatches.
+        self.assertFalse(eval_if(cond, _pr_ctx("fix/normal-change")))
+        self.assertFalse(eval_if(cond, _pr_ctx("", event_name="workflow_dispatch", ref="refs/heads/staging")))
+        # Opt-in (WINDOWS_RUNNER set): runs on normal same-repo PR and staging dispatch, skips on revert/* and fork PRs.
+        with_win = {**_pr_ctx("fix/normal-change"), "vars.WINDOWS_RUNNER": '["self-hosted","Windows","X64"]'}
+        self.assertTrue(eval_if(cond, with_win))
+        self.assertFalse(eval_if(cond, {**_pr_ctx("revert/0123456789ab"), "vars.WINDOWS_RUNNER": '["self-hosted","Windows","X64"]'}))
+        self.assertFalse(eval_if(cond, {**_pr_ctx("fix/normal-change", same_repo=False), "vars.WINDOWS_RUNNER": '["self-hosted","Windows","X64"]'}))
+        self.assertTrue(eval_if(cond, {**_pr_ctx("", event_name="workflow_dispatch", ref="refs/heads/staging"), "vars.WINDOWS_RUNNER": '["self-hosted","Windows","X64"]'}))
+        self.assertFalse(eval_if(cond, {**_pr_ctx("", event_name="workflow_dispatch", ref="refs/heads/revert/0123456789ab"), "vars.WINDOWS_RUNNER": '["self-hosted","Windows","X64"]'}))
 
 
 if __name__ == "__main__":

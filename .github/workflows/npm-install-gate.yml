@@ -1,9 +1,9 @@
-# Cross-OS npm install gate (UNB-374, 4 Dec 2026 fresh-install benchmark):
+# Cross-OS npm install gate (UNB-374, 4 Dec 2026; UNB-343, 5 Dec 2026 billing-free CI):
 # Packs `unbrowse` and `@unbrowse/<platform>` from the PR, installs into clean HOMEs with npm 10 and npm 11
 # (default scripts and --ignore-scripts), verifies both `unbrowse` and `unb` bins, lazy skill install, one-line
 # missing-platform message, `unbrowse connect --yes`, `unbrowse --version`, and `unbrowse do` on a local fixture.
-# Linux runs on Boat/Steam failover (CI_LINUX_LARGE); macOS and Windows run on GitHub-hosted runners when
-# GH_HOSTED_OS_ENABLED=true, on release/** branches, or on workflow_dispatch. No secret is held here.
+# Linux routes via CI_LINUX_LARGE (Boat <-> Steam Machine failover); macOS runs on vars.MAC_RUNNER (Lewis's Mac,
+# falling back to macos-15 only when unset); Windows runs only when vars.WINDOWS_RUNNER is set and skips otherwise.
 name: NPM install gate
 
 on:
@@ -104,22 +104,77 @@ jobs:
       - name: Build unbrowse-node and unb
         working-directory: unbrowse-node
         run: cargo build --locked --bin unbrowse-node --bin unb
+      - name: Stop leftover gate nodes from earlier cancelled runs
+        run: pkill -f "unbrowse-npm-gate-.*/.*/unbrowse-node" 2>/dev/null || true
       - name: Pack, install (npm 10 & 11, scripts on/off), and run stranger CLI checks
         run: node .github/scripts/npm-install-gate.mjs --platform "linux-x64"
+      - name: Note skipped Windows check in job summary
+        if: ${{ always() && vars.WINDOWS_RUNNER == '' }}
+        run: |
+          echo "::notice::Windows (win32-x64) was not tested because no free Windows runner exists (WINDOWS_RUNNER is unset)."
+          {
+            echo "### Cross-OS npm install gate"
+            echo
+            echo "- **Windows (\`win32-x64\`)**: not tested — skipped because no free Windows runner exists (\`WINDOWS_RUNNER\` is not set)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
-  npm-install-cross-os:
-    name: npm install (${{ matrix.platform }})
+  npm-install-macos:
+    name: npm install (darwin-arm64)
     needs: scope
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.npm_gate == 'true') && (vars.GH_HOSTED_OS_ENABLED == 'true' || github.event_name == 'workflow_dispatch' || startsWith(github.base_ref, 'release/') || startsWith(github.ref, 'refs/heads/release/'))) }}
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.npm_gate == 'true')) }}
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: macos, platform: darwin-arm64, runner: macos-15 }
-          - { os: windows, platform: win32-x64, runner: windows-2025 }
-    runs-on: ${{ matrix.runner }}
+    runs-on: "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'macos-15' }}"
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Self-hosted macOS launchd service starts with a minimal PATH; add Homebrew paths for build tools (cmake)
+      # before setup-node so setup-node's pinned Node/npm stays first on PATH.
+      - name: Add Homebrew paths on self-hosted Mac
+        run: |
+          for d in /usr/local/bin /opt/homebrew/bin; do
+            [ -d "$d" ] && echo "$d" >> "$GITHUB_PATH"
+          done
+          true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: vendor
+        with:
+          path: unbrowse-node/vendor
+          key: btls-sys-${{ runner.os }}-${{ hashFiles('unbrowse-node/scripts/apply-tls-patch.sh', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-ext.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-pss.patch', 'unbrowse-node/crates/learn/assets/chrome-clienthello/chrome-grease-sigalg.patch') }}
+      - if: steps.vendor.outputs.cache-hit != 'true'
+        working-directory: unbrowse-node
+        run: sh scripts/apply-tls-patch.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: unbrowse-node -> target
+      - name: Build unbrowse-node and unb
+        working-directory: unbrowse-node
+        run: cargo build --locked --bin unbrowse-node --bin unb
+      - name: Stop leftover gate nodes from earlier cancelled runs
+        run: pkill -f "unbrowse-npm-gate-.*/.*/unbrowse-node" 2>/dev/null || true
+      - name: Pack, install (npm 10 & 11, scripts on/off), and run stranger CLI checks
+        run: node .github/scripts/npm-install-gate.mjs --platform "darwin-arm64"
+
+  npm-install-windows:
+    name: npm install (win32-x64)
+    needs: scope
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!cancelled() && !startsWith(github.head_ref, 'revert/') && !startsWith(github.ref, 'refs/heads/revert/') && (needs.scope.result != 'success' || needs.scope.outputs.npm_gate == 'true') && vars.WINDOWS_RUNNER != '') }}
+    permissions:
+      contents: read
+    runs-on: ${{ fromJSON(vars.WINDOWS_RUNNER) }}
     timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -151,4 +206,4 @@ jobs:
         working-directory: unbrowse-node
         run: cargo build --locked --bin unbrowse-node --bin unb
       - name: Pack, install (npm 10 & 11, scripts on/off), and run stranger CLI checks
-        run: node .github/scripts/npm-install-gate.mjs --platform "${{ matrix.platform }}"
+        run: node .github/scripts/npm-install-gate.mjs --platform "win32-x64"

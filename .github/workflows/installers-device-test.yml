@@ -1,7 +1,7 @@
-# Each installer on a fresh machine of its own kind: the Mac disk image on a Mac, the Windows setup on Windows, the
-# .deb on Ubuntu. Installed and opened the way a person does it, then checked from outside: the window brought the
-# node up by itself and the node's MCP answers (.github/scripts/installer-device-test.sh, DEVICE_TEST_OK). Screenshots
-# of the window go up as the device-<os> artifact.
+# Each installer on a fresh machine of its own kind: the Mac disk image on a Mac, the Windows setup on Windows (when
+# vars.WINDOWS_RUNNER names one; skipped otherwise under UNB-343), the .deb on Ubuntu. Installed and opened the way a
+# person does it, then checked from outside: the window brought the node up by itself and the node's MCP answers
+# (.github/scripts/installer-device-test.sh, DEVICE_TEST_OK). Screenshots of the window go up as the device-<os> artifact.
 #
 # release.yml calls it for every production release and every dry run, with its own run, before npm publishes anything:
 # a release is only made from installers that passed. Dispatch it with a release run's id to test that run's files
@@ -36,7 +36,6 @@ jobs:
       matrix:
         include:
           - { os: macos, runner: "${{ vars.MAC_RUNNER && fromJSON(vars.MAC_RUNNER) || 'macos-15' }}" }
-          - { os: windows, runner: windows-2025 }
           - { os: linux, runner: boat-small }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -75,3 +74,54 @@ jobs:
       - if: always()
         name: Upload device screenshots to R2
         run: python3 -I .github/scripts/ci_artifact.py put --name "device-${{ matrix.os }}" --path "$RUNNER_TEMP/device" --if-no-files-found ignore
+      - name: Note skipped Windows device test in job summary
+        if: ${{ always() && matrix.os == 'linux' && vars.WINDOWS_RUNNER == '' }}
+        run: |
+          echo "::notice::Windows installer device test was not run because no free Windows runner exists (WINDOWS_RUNNER is unset)."
+          {
+            echo "### Installer device test"
+            echo
+            echo "- **Windows**: not tested — skipped because no free Windows runner exists (\`WINDOWS_RUNNER\` is not set)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  device-windows:
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    name: Device (windows)
+    if: ${{ vars.WINDOWS_RUNNER != '' }}
+    runs-on: ${{ fromJSON(vars.WINDOWS_RUNNER) }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CI_ARTIFACTS_URL: ${{ vars.CI_ARTIFACTS_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Which run
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIVEN: ${{ inputs.run-id }}
+        run: |
+          id=${GIVEN:-$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --status success -L 1 --json databaseId --jq '.[0].databaseId')}
+          test -n "$id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "Testing the installers of run $id"
+      - name: Download installers from R2
+        env:
+          GITHUB_RUN_ID: ${{ steps.run.outputs.id }}
+        run: |
+          python3 -I .github/scripts/ci_artifact.py get --name installers --path "$RUNNER_TEMP/installers"
+      - name: Install, open, check
+        run: bash .github/scripts/installer-device-test.sh windows "$RUNNER_TEMP/installers" "$RUNNER_TEMP/device"
+      - name: Remote MCP address, set up in the window
+        continue-on-error: true
+        run: bash .github/scripts/installer-remote-onboarding.sh windows "$RUNNER_TEMP/device"
+      - if: always()
+        name: Upload device screenshots to R2
+        run: python3 -I .github/scripts/ci_artifact.py put --name "device-windows" --path "$RUNNER_TEMP/device" --if-no-files-found ignore
