@@ -1956,12 +1956,25 @@ pub fn vault_fill(args: &[String]) -> Option<crate::vault::Ref> {
 
 /// What the browser's own frame check holds the field to: the login's site, and for a port-scoped login its whole
 /// origin (https, that port), so a frame of the right site on another port or scheme gets nothing either.
-fn frame_site(r: &crate::vault::Ref) -> String {
-    let site = unbrowse_learn::identity::site_of(&r.site);
+/// What the browser holds a vault fill's field frame to: the validated page's own site (so an official regional or
+/// sign-in twin approved by `Ref::fits_page`, such as `amazon.com.sg` filled on `amazon.sg`, checks the frame against
+/// the page's site rather than the vault ref's), falling back to `r`'s own site, and `https://<site>:<port>` for a
+/// port-scoped login.
+fn frame_site_for(r: &crate::vault::Ref, page: &str) -> String {
+    let site = url::Url::parse(page)
+        .ok()
+        .and_then(|u| u.host_str().map(unbrowse_learn::identity::site_of))
+        .filter(|_| r.fits_page(page))
+        .unwrap_or_else(|| unbrowse_learn::identity::site_of(&r.site));
     match r.port() {
         Some(port) => format!("https://{site}:{port}"),
         None => site,
     }
+}
+
+#[cfg(test)]
+fn frame_site(r: &crate::vault::Ref) -> String {
+    frame_site_for(r, "")
 }
 
 /// Fills a login from the vault into `target`, for `who`. The node types the password itself, and only into a field
@@ -2005,7 +2018,7 @@ pub fn fill_from_vault(args: &[String], site: Option<&str>, who: &str, session: 
     let password = crate::vault::secret_for(&keep, keys, &r)?;
     // The page's address is on the login's site, and the browser checks the field's own frame too: a frame from
     // another site inside a page of the right one gets nothing.
-    let on = frame_site(&r);
+    let on = frame_site_for(&r, &page);
     // A password goes only into a password field, a code only into a field made for one: the browser checks the
     // field it writes into, so a comment box on the right site never takes the login and posts it.
     let field = if r.code { "code" } else { "password" };
@@ -2895,9 +2908,13 @@ pub fn open_in_a_window(site: &str) {
 }
 
 /// Launches `site`'s browser again with a window, for the step that found a door refusing a client with none: the
-/// running browser is closed, so the next command starts one that shows itself.
+/// running browser is closed without forgetting the site's recorded host profile, so the next command starts one that
+/// shows itself in the same profile.
 pub fn relaunch_in_a_window(site: &str) {
-    closed(&sockets(), site);
+    if running(site) {
+        let _ = run(site, None, &["close"]);
+    }
+    READ_FOR_NO_WINDOW.locked().retain(|(s, _)| s != site);
     open_in_a_window(site);
 }
 
@@ -5785,6 +5802,44 @@ mod tests {
         assert_eq!(frame_site(&p), "https://example.org:2083");
         let g = crate::vault::Ref::parse("vault:github.com:me").unwrap();
         assert_eq!(frame_site(&g), "github.com");
+    }
+
+    /// Regression (Nov 27 vs staging, B1): `relaunch_in_a_window` must preserve the site's recorded host profile
+    /// (`profile_file`, e.g. `www.<site>`) rather than deleting it via `closed` and opening a blank bare-site profile.
+    #[test]
+    fn relaunch_in_a_window_preserves_recorded_host_profile() {
+        let _home = store::scratch_home("relaunch-keeps-profile");
+        let site = "relaunch-profile.example";
+        let socks = sockets();
+        let prof = store::profiles_dir().join("www.relaunch-profile.example");
+        runs_in(&socks, site, &prof);
+        assert_eq!(profile_of(&socks, &store::profiles_dir(), site), prof.to_string_lossy());
+        relaunch_in_a_window(site);
+        assert!(windowed(site), "relaunch_in_a_window must mark site windowed");
+        assert_eq!(
+            profile_of(&socks, &store::profiles_dir(), site),
+            prof.to_string_lossy(),
+            "relaunch_in_a_window must preserve the recorded www.<site> profile file"
+        );
+        closed(&socks, site);
+    }
+
+    /// Regression (Nov 27 vs staging, B2): an official twin-site vault login (`vault:amazon.com.sg:me`) approved by
+    /// `Ref::fits_page` for `https://www.amazon.sg/ap/signin` must pass `amazon.sg` (the validated page's site) to the
+    /// browser's frame check, not `amazon.com.sg`, while failing closed for any page `fits_page` rejects.
+    #[test]
+    fn official_twin_site_login_holds_frame_check_to_the_validated_pages_site() {
+        let r = crate::vault::Ref::parse("vault:amazon.com.sg:me").unwrap();
+        let page = "https://www.amazon.sg/ap/signin";
+        assert!(r.fits_page(page), "amazon.com.sg login is approved for official twin amazon.sg");
+        assert_eq!(frame_site_for(&r, page), "amazon.sg", "frame check must use the validated page's site");
+        assert_eq!(frame_site_for(&r, "https://evil.example/ap/signin"), "amazon.com.sg", "unvalidated page must fail closed to ref site");
+
+        let g = crate::vault::Ref::parse("vault:google.com:me").unwrap();
+        assert_eq!(frame_site_for(&g, "https://www.youtube.com/signin"), "youtube.com");
+
+        let p = crate::vault::Ref::parse("vault:example.org:2083:admin").unwrap();
+        assert_eq!(frame_site_for(&p, "https://panel.example.org:2083/login"), "https://example.org:2083");
     }
 }
 

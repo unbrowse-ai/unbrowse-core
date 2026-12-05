@@ -151,8 +151,10 @@ fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bo
         quote_at[i] = active;
         if matches!(b, b'"' | b'\'') {
             if active == Some(b) {
-                active = None;
-            } else if active.is_none() {
+                if i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t' | b'\r' | b'\n') {
+                    active = None;
+                }
+            } else if active.is_none() && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'=')) {
                 active = Some(b);
             }
         }
@@ -163,14 +165,15 @@ fn command_line_names_profile(cmdline: &str, profile: &str, case_insensitive: bo
         let at = start + rel;
         let end = at + pat.len();
         let after_sep = if matches!(bytes.get(end).copied(), Some(b'\\' | b'/')) { end + 1 } else { end };
-        let matched = match quote_at[at] {
+        let before = if at >= 4 && &bytes[at - 4..at] == br"\\?\" { at - 4 } else { at };
+        let matched = match quote_at[before] {
             Some(q) => {
-                let before_ok = at > 0 && (bytes[at - 1] == q || bytes[at - 1] == b'=');
+                let before_ok = before > 0 && (bytes[before - 1] == q || bytes[before - 1] == b'=');
                 let after_ok = bytes.get(after_sep).copied() == Some(q);
                 before_ok && after_ok
             }
             None => {
-                let before_ok = at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b'=');
+                let before_ok = before == 0 || matches!(bytes[before - 1], b' ' | b'\t' | b'=');
                 let after_ok = matches!(bytes.get(after_sep).copied(), None | Some(b' ' | b'\t' | b'\r' | b'\n'));
                 before_ok && after_ok
             }
@@ -451,6 +454,44 @@ mod every_system_tests {
                 false
             ),
             "non-ASCII prefix mismatch must advance cleanly along UTF-8 char boundaries"
+        );
+    }
+
+    /// Regression (Nov 27 vs staging, B3): Unix `ps -o command=` output with an apostrophe in `$HOME` (e.g. `O'Brien`)
+    /// must not trip quote tracking, and Windows command lines carrying a `\\?\` verbatim prefix must still match.
+    #[test]
+    fn command_line_names_profile_handles_apostrophe_paths_and_windows_verbatim_prefix() {
+        assert!(
+            command_line_names_profile(
+                "/Users/O'Brien/Chrome --user-data-dir=/Users/O'Brien/.unbrowse/profiles/shop.example --headless",
+                "/Users/O'Brien/.unbrowse/profiles/shop.example",
+                false
+            ),
+            "apostrophe in Unix ps command line must not open an unmatched quote"
+        );
+        assert!(
+            command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir=\\?\C:\profiles\try-1 --headless"#,
+                r"C:\profiles\try-1",
+                true
+            ),
+            "unquoted Windows \\\\?\\ verbatim prefix in cmdline must match profile"
+        );
+        assert!(
+            command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="\\?\C:\profiles\my shop" --headless"#,
+                r"C:\profiles\my shop",
+                true
+            ),
+            "quoted Windows \\\\?\\ verbatim prefix in cmdline must match profile"
+        );
+        assert!(
+            !command_line_names_profile(
+                r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --user-data-dir="\\?\C:\profiles\try-1 backup" --headless"#,
+                r"C:\profiles\try-1",
+                true
+            ),
+            "quoted Windows \\\\?\\ sibling path must still be rejected"
         );
     }
 

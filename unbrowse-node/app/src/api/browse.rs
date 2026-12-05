@@ -102,6 +102,17 @@ fn site_for_background_learn(result: Result<&str, &str>, stopped: bool, previous
     }
 }
 
+fn should_relaunch_no_window(done_ok: bool, closes: bool, windowed: bool, headless_only: bool) -> bool {
+    done_ok && !closes && !windowed && !headless_only
+}
+
+fn background_learn_site(result: Result<&str, &str>, stopped: bool, relaunching: bool, previous: impl FnOnce() -> Option<String>) -> Option<String> {
+    if relaunching {
+        return None;
+    }
+    site_for_background_learn(result, stopped, previous)
+}
+
 pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, site: String, goal: String, named: &str) -> Result<Value, Fail> {
     // A command whose words came as one item is the agent's to resend, said before any browser starts.
     if let Some(said) = crate::browse::words_run_together(&args) {
@@ -301,8 +312,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
         // sign-in again, as the page it had open went with the old browser. Read on every step, as the refusal loads
         // after the click that sent the address has answered; acted on once a launch, never when the owner keeps
         // windows off.
-        let refused_no_window = crate::browse::refused_no_window_since(&on, mark);
-        let no_window = refused_no_window && !closes && !crate::browse::windowed(&on) && !crate::browsers::headless_only();
+        let no_window = should_relaunch_no_window(done.is_ok(), closes, crate::browse::windowed(&on), crate::browsers::headless_only())
+            && crate::browse::refused_no_window_since(&on, mark);
         if no_window {
             eprintln!("   [browse] {on}: a sign-in refused the browser for having no window; launching it again with one");
             crate::browse::relaunch_in_a_window(&on);
@@ -375,7 +386,8 @@ pub(super) async fn do_browse(node: &Arc<Node>, a: &Agent, args: Vec<String>, si
     // A command that timed out may still have done its work (a page that never goes quiet still loaded): the node
     // learns from what the browser did either way.
     let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
-    let on = site_for_background_learn(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), stopped, || crate::browse::last_site(&session));
+    let relaunching = out.as_ref().is_ok_and(|(.., no_window)| *no_window);
+    let on = background_learn_site(out.as_ref().map(|(on, ..)| on.as_str()).map_err(String::as_str), stopped, relaunching, || crate::browse::last_site(&session));
     if let (true, false, Some(on)) = (learning, closes, on) {
         let (n, session) = (node.clone(), session.clone());
         tokio::task::spawn_blocking(move || {
@@ -1095,6 +1107,22 @@ mod observe_tests {
         assert_eq!(site_for_background_learn(Err("the browser timed out"), false, previous).as_deref(), Some("before.example"));
         assert_eq!(site_for_background_learn(Ok("after.example"), false, previous).as_deref(), Some("after.example"));
         assert_eq!(site_for_background_learn(Ok("after.example"), true, previous).as_deref(), Some("after.example"));
+    }
+
+    /// Regression (Nov 27 vs staging, B1): a failed step must never relaunch the browser into windowed mode, and a
+    /// `browse.refused_no_window` relaunch must skip background `learn_now`/`refresh_jar` so `cookies get --all` does
+    /// not relaunch the browser early or overwrite the cookie jar.
+    #[test]
+    fn refused_no_window_gates_relaunch_and_skips_background_learn() {
+        assert!(!should_relaunch_no_window(false, false, false, false), "failed step must not mutate windowed state");
+        assert!(!should_relaunch_no_window(true, true, false, false), "close step must not relaunch");
+        assert!(!should_relaunch_no_window(true, false, true, false), "already windowed must not relaunch again");
+        assert!(!should_relaunch_no_window(true, false, false, true), "headless_only must not relaunch windowed");
+        assert!(should_relaunch_no_window(true, false, false, false));
+
+        let previous = || Some("before.example".to_string());
+        assert_eq!(background_learn_site(Ok("site.example"), false, true, previous), None, "relaunching for no_window must skip background learn and refresh_jar");
+        assert_eq!(background_learn_site(Ok("site.example"), false, false, previous).as_deref(), Some("site.example"));
     }
 
     /// Loom's library, opened signed in, was told "a check that asks for a person, not the page asked for": its first
