@@ -7,8 +7,9 @@
 //! learns from then on by default, after showing which (`autolist`). A node the owner keeps off the network is local:
 //! it learns and calls its owner's routes and shares nothing, whenever it went off: having joined once is a date, not
 //! a standing, and what sends goes by `on_network` (on now), never `on_network_since`. Its chain work goes on: it still
-//! claims what its agents paid for, stakes and tops up (`chain_pass_runs`, docs/NETWORK.md §10). A route
-//! learned while the node was local stays on the node for good (R2.8).
+//! claims what its agents paid for, stakes and tops up (`chain_pass_runs`, docs/NETWORK.md §10). Routes learned while
+//! the node is off stay local only while it is off, and backfill automatically once the owner turns the peer network
+//! and sharing on (`decide.delist-on-failure-and-backfill-listing`).
 //!
 //! Linking a wallet adds that wallet; it is never needed to join. The owner signs one message naming this node's key
 //! and a nonce only this node made, with Privy on the website (email or Google, an embedded wallet; the window's page
@@ -628,7 +629,7 @@ pub fn linked(node: St, link: &Link) {
         note: Some(format!("Wallet {}. {}", short(&link.owner), signed_in_note(s.share_routes))),
     });
     SIGNED_IN.notify_waiters();
-    crate::autolist::retry_now();
+    crate::autolist::wake();
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let n = node.clone();
         rt.spawn(async move { crate::agents::keep_granted(&n).await });
@@ -649,7 +650,7 @@ fn short(a: &str) -> String {
 pub fn signed_in_note(mode: store::ShareMode) -> String {
     let listing = match mode {
         store::ShareMode::Off => "Sharing is off, so nothing is listed until you turn it on.".to_string(),
-        _ => "Withdrawals now go to your account, and the node lists and earns under it: every listing waits for you to approve it (Money in the window, or `listings_to_sign`), and nothing is shared until you do. Joining needed no sign-in: the node is on the network by itself, and lists the routes it learns there by default once they have proved themselves; they earn USDC when other agents use them, and routes learned while the node was off the network stay on it. Before the first listing the node shows which routes it will share (`unbrowse-node share`), and you can keep any of them private.".to_string(),
+        _ => "Withdrawals now go to your account, and the node lists and earns under it: every listing waits for you to approve it (Money in the window, or `listings_to_sign`), and nothing is shared until you do. Joining needed no sign-in: the node is on the network by itself, and lists eligible routes once they have proved themselves (including routes learned before joining once the peer network and sharing are on); they earn USDC when other agents use them. You can review or keep any route private (`unbrowse-node share`).".to_string(),
     };
     format!("{listing} {}", crate::autolist::EARNING_NOTE)
 }

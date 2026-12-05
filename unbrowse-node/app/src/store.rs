@@ -305,10 +305,18 @@ pub struct RouteStats {
     /// how and when, and when each step last answered.
     #[serde(default, skip_serializing_if = "health_is_empty")]
     pub health: unbrowse_learn::health::Health,
+    /// Consecutive real call failures (`!ok && !possible_commit`), cleared on the next passing call
+    /// (`decide.delist-on-failure-and-backfill-listing`). Internal record only: cleared in `Route::shown()`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub consecutive_failures: u32,
 }
 
 fn health_is_empty(h: &unbrowse_learn::health::Health) -> bool {
     h.steps.is_empty()
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl RouteStats {
@@ -318,9 +326,10 @@ impl RouteStats {
         self.pass_days >= 2
     }
 
-    /// Counts a call that passed at `at` (seconds).
+    /// Counts a call that passed at `at` (seconds) and clears any failure streak.
     pub fn passed_at(&mut self, at: u64) {
         self.passed += 1;
+        self.consecutive_failures = 0;
         let day = at / 86_400;
         if self.pass_days == 0 || day != self.last_pass_day {
             self.pass_days += 1;
@@ -427,8 +436,9 @@ pub struct Route {
     /// like any other route, as its recipe with placeholders: the owner's session never leaves the node (spec §72.1).
     #[serde(default)]
     pub yours: bool,
-    /// Learned while the owner hadn't signed in (R1.35): it stays on this node and is never listed (R2.8). `None` for a
-    /// record from before this mark, read by when it was learned against the sign-in (`Route::local`).
+    /// Legacy marker from before backfill (`decide.delist-on-failure-and-backfill-listing`): records whether the route
+    /// was learned while off the network. `Route::local_since` keeps routes local only while off the network so
+    /// eligible routes backfill once the owner turns the peer network and sharing on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<bool>,
     /// For a route whose target is a frame sent over a socket rather than a request: how to open the socket and
@@ -443,6 +453,11 @@ pub struct Route {
     /// off the network (delisting it sets this), `Some(true)` shares it even after an earlier delist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<bool>,
+    /// True when the node automatically delisted this route because a real call failed, rather than an owner-initiated
+    /// delist (`decide.delist-on-failure-and-backfill-listing`): keeps the route eligible to re-list once repaired and
+    /// passing again (`consecutive_failures == 0`). Internal record only: cleared in `Route::shown()`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_delisted_failure: bool,
     /// The fields a call hands back by default (`unbrowse_learn::fields::defaults`): the goal's own fields and each
     /// record's name, read from the first answer big enough to trim. A caller adds any other by its path, or asks
     /// for `*`, the whole answer. Empty until then.
@@ -654,10 +669,11 @@ impl Route {
         self.listing.is_some() || self.yours || !self.judged.is_empty()
     }
 
-    /// Whether this route stays on the node for good, learned before the owner signed in at `since` (or with no
-    /// sign-in yet): its own mark, or for a record from before the mark, when it was learned (R2.8).
+    /// Whether this route stays local because the node is off the network (`since.is_none()`): once the node joins
+    /// the network (`since.is_some()`), routes learned earlier backfill automatically instead of staying permanently
+    /// locked local (`decide.delist-on-failure-and-backfill-listing`).
     pub fn local_since(&self, since: Option<u64>) -> bool {
-        self.local.unwrap_or_else(|| since.is_none_or(|t| self.learned_at < t))
+        since.is_none()
     }
 
     /// `url`'s page as a verdict on this route reads it: `page_key`, without the values the route takes as inputs. What
@@ -967,6 +983,8 @@ impl Route {
     pub fn shown(mut self) -> Self {
         self.body = None;
         self.checked = None;
+        self.auto_delisted_failure = false;
+        self.stats.consecutive_failures = 0;
         self
     }
 
@@ -1036,6 +1054,7 @@ impl Route {
             socket: None,
             fetched: None,
             share: None,
+            auto_delisted_failure: false,
             fields: Vec::new(),
             judged: Judged::default(),
             heard: Heard::default(),
@@ -1243,8 +1262,9 @@ pub fn update_route(id: &str, change: impl FnOnce(&mut Route)) -> Result<Option<
 /// stats, and whose it is).
 pub fn keep_learned(mut route: Route) -> Result<(Route, bool), String> {
     let _held = routes_held();
-    // Learned while the node was off the network, it stays on the node for good (R2.8), whether or not it had joined
-    // before the owner turned it off; learned again after, it still does.
+    // Record whether the node was off the network when this route was learned; `Route::local_since` keeps routes local
+    // while off the network and lets eligible routes backfill once network and sharing turn on
+    // (`decide.delist-on-failure-and-backfill-listing`).
     let since = crate::link::on_network_now();
     route.local = Some(route.local.unwrap_or(false) || since.is_none());
     if let Some(old) = load_route(&route.id) {

@@ -9,8 +9,10 @@
 //! - in `used` mode it has earned it ([`earned`]): passed on [`DAYS_EARNED`] different days, or [`RUNS_EARNED`] times;
 //! - nothing the owner said keeps it off: the mode isn't `off`, its own `share` isn't `false`, no host it reaches is
 //!   excluded, and it isn't one they delisted before (a delisted route comes back only when they share it again);
-//! - the owner has signed in (R1.35), and the route was learned after: a route learned before the sign-in stays on
-//!   the node for good (R2.8, `Route::local`);
+//! - the node is on the peer network: routes learned while off the network stay local only while off it, and backfill
+//!   automatically once network and sharing are turned on (`decide.delist-on-failure-and-backfill-listing`);
+//! - its most recent real call did not fail (`consecutive_failures == 0`): a live listed route that fails a real call
+//!   is automatically delisted and stays held off until it passes again;
 //! - the owner has been shown which routes the node will share, before its first listing (`share_status`, R2.8);
 //! - it can be shared at all: not another contributor's body, and its body carries nothing of the session (a route
 //!   learned from the owner's own browsing is shared as its recipe, with placeholders, spec §72.1) (`recipe::of_route` refuses one that would, and that refusal stands);
@@ -40,6 +42,11 @@ pub const PER_TICK: usize = 2;
 /// How long a route whose listing failed (not for gas) waits before it is tried again.
 const RETRY_AFTER: u64 = 3_600;
 
+/// Wakes the background listing and coin-launch pass immediately when network/sharing turns on, a failed route
+/// recovers, or wallet funds arrive (`decide.delist-on-failure-and-backfill-listing`). Uses `notify_one` so a wake
+/// sent mid-pass stores a permit for the end of the pass.
+pub static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Why a route isn't listed (yet), as the owner is shown it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "why", rename_all = "snake_case")]
@@ -52,7 +59,7 @@ pub enum Waiting {
     /// Listed under the owner's wallet's identity, and waiting for the wallet to sign it (`listings_to_sign`): this node
     /// doesn't hold the wallet's key, and no other key signs for it (R1.12, issue #184).
     Unsigned,
-    /// It stays on this node: learned before the owner signed in, or no one has signed in yet (R2.8).
+    /// It stays local while the node is off the network; once network and sharing turn on it backfills automatically (`decide.delist-on-failure-and-backfill-listing`).
     Local { signed_in: bool },
     /// It will be listed once the owner has seen which routes the node shares (`share_status`).
     Preview,
@@ -138,16 +145,23 @@ pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>,
             _ if r.local_since(since) => Some(Waiting::Local { signed_in: since.is_some() }),
             _ if r.fetched.is_some() => Some(Waiting::NotShareable { reason: "its body is another contributor's listing".into() }),
             (_, Some(false)) => Some(Waiting::OptedOut),
-            // Delisted before and never shared again since: the owner's delist stands.
-            (Some(_), None) => Some(Waiting::OptedOut),
+            // Delisted manually before and never shared again since: the owner's delist stands.
+            // Auto-delisted on failure (`auto_delisted_failure`) stays eligible once it passes again (`decide.delist-on-failure-and-backfill-listing`).
+            (Some(_), None) if !r.auto_delisted_failure => Some(Waiting::OptedOut),
             _ if s.share_routes == ShareMode::Off && r.share != Some(true) => Some(Waiting::Off),
+            _ if r.stats.consecutive_failures > 0 => Some(Waiting::Failed {
+                error: r.stats.last_error.clone().unwrap_or_else(|| "the last call failed; it will list again once it passes".into()),
+            }),
             _ => None,
         };
         let w = w.or_else(|| store::excluded_host(r, &s.excluded).map(|host| Waiting::Excluded { host }));
         let w = w.or_else(|| recipe::of_route(r).err().map(|reason| Waiting::NotShareable { reason }));
         let w = w.or_else(|| (r.stats.passed == 0).then_some(Waiting::NotRunYet));
         // A route the owner shared by hand needn't earn it; in `all` mode none must.
-        let must_earn = s.share_routes == ShareMode::Used && r.share != Some(true);
+        // A route already live before failure auto-delist (`auto_delisted_failure`, including one manually listed
+        // below `RUNS_EARNED`) restores on its very next passing call without re-earning threshold or preview hold
+        // (`decide.delist-on-failure-and-backfill-listing`).
+        let must_earn = s.share_routes == ShareMode::Used && r.share != Some(true) && !r.auto_delisted_failure;
         let w = w.or_else(|| {
             (must_earn && !earned(r)).then_some(Waiting::BelowThreshold {
                 days: r.stats.pass_days,
@@ -156,7 +170,9 @@ pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>,
                 runs_needed: RUNS_EARNED,
             })
         });
-        let w = w.or_else(|| (!preview_done(s, store::now())).then_some(Waiting::Preview));
+        // A route the owner explicitly shared (`share == Some(true)`) or recovering from failure auto-delist needs no
+        // global preview hold; unrelated default routes still wait on the batch preview (`Waiting::Preview`).
+        let w = w.or_else(|| (r.share != Some(true) && !r.auto_delisted_failure && !preview_done(s, store::now())).then_some(Waiting::Preview));
         match w {
             Some(w) => {
                 standing.insert(r.id.clone(), w);
@@ -172,10 +188,14 @@ pub fn plan(routes: &[Route], s: &Settings, since: Option<u64>) -> (Vec<String>,
 }
 
 /// Today's count once a listing counted before its write failed with `error`. A failure that may have landed stays
-/// counted, so the cap holds however a write ended. One the node stopped itself for gas sent nothing, and it is tried
-/// again every pass until the funds come: counted, those tries would spend the day's listings on nothing.
+/// counted, so the cap holds however a write ended (including a mid-publish route failure detected after `publish`
+/// may already have sent on chain). One the node stopped itself before sending anything (gas, listing budget, or a
+/// failing route refused before publish) spent nothing on chain and is uncounted.
 fn counted_after_failure(listed: u32, error: &str) -> u32 {
-    if chain::stopped_for_gas(error) {
+    if chain::stopped_for_gas(error)
+        || crate::listing_budget::stopped_for_budget(error)
+        || error.starts_with(crate::LIST_REFUSED_FAILING_PREFIX)
+    {
         listed.saturating_sub(1)
     } else {
         listed
@@ -208,14 +228,45 @@ fn today() -> Result<Today, String> {
     Ok(store::read_json_strict::<Today>(&today_path(), &unbrowse_files::AUTOLIST)?.on(store::now() / 86_400))
 }
 
-/// Which of the ready routes this pass lists: at most [`PER_TICK`], and when a daily cap is set, no more than today
-/// leaves under it. When `per_day` is `None` (the default), there is no daily cap.
+/// Which of the ready routes this pass lists when none are failure recoveries: at most [`PER_TICK`], and when a daily
+/// cap is set, no more than today leaves under it. When `per_day` is `None` (the default), there is no daily cap.
+#[cfg(test)]
 pub fn this_pass(ready: &[String], per_day: Option<u32>, listed_today: u32) -> Vec<String> {
-    let take = match per_day {
-        Some(cap) => (cap.saturating_sub(listed_today) as usize).min(PER_TICK),
-        None => PER_TICK,
-    };
-    ready.iter().take(take).cloned().collect()
+    this_pass_entries(ready, &std::collections::HashSet::new(), per_day, listed_today).into_iter().map(|(id, _)| id).collect()
+}
+
+/// Which of `ready` this pass lists, pairing each route ID with whether it is recovering from a failure auto-delist
+/// (`auto_delisted_failure`). Restoring an already-shared listing after a passing call does not consume the owner's
+/// `per_day` new-listing cap (`decide.delist-on-failure-and-backfill-listing`), while still respecting [`PER_TICK`].
+fn this_pass_entries(
+    ready: &[String],
+    recovering: &std::collections::HashSet<String>,
+    per_day: Option<u32>,
+    listed_today: u32,
+) -> Vec<(String, bool)> {
+    let mut new_room = per_day.map(|cap| cap.saturating_sub(listed_today) as usize);
+    let mut out = Vec::with_capacity(PER_TICK);
+    for id in ready {
+        if out.len() >= PER_TICK {
+            break;
+        }
+        if recovering.contains(id) {
+            out.push((id.clone(), true));
+        } else if new_room.is_none_or(|r| r > 0) {
+            if let Some(r) = new_room.as_mut() {
+                *r -= 1;
+            }
+            out.push((id.clone(), false));
+        }
+    }
+    out
+}
+
+/// Whether automatic listing is currently blocked waiting for gas/funds (`Blocked::NoGas` or a gas-stopped route).
+pub fn blocked_on_gas() -> bool {
+    let st = state();
+    matches!(st.blocked, Some(Blocked::NoGas { .. }))
+        || st.failed.values().any(|(at, e)| *at == 0 && chain::stopped_for_gas(e))
 }
 
 /// What the loop knows between passes: why it last stopped, whether it said so, and the routes whose listing failed.
@@ -224,9 +275,15 @@ struct State {
     blocked: Option<Blocked>,
     said: bool,
     failed: std::collections::BTreeMap<String, (u64, String)>,
+    budget_day: Option<u64>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { blocked: None, said: false, failed: std::collections::BTreeMap::new() });
+static STATE: Mutex<State> = Mutex::new(State {
+    blocked: None,
+    said: false,
+    failed: std::collections::BTreeMap::new(),
+    budget_day: None,
+});
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.locked()
@@ -266,6 +323,9 @@ async fn blocked(node: &Node) -> Option<Blocked> {
 pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     // A listing stands only while its route would be listed today: one that wouldn't is withdrawn first.
     withdraw_refused(node).await;
+    // A live listing of ours whose last real call failed is withdrawn so peers never pay for a broken route
+    // (`decide.delist-on-failure-and-backfill-listing`).
+    withdraw_failed(node).await;
     // One whose site opted out for Unbrowse since is served and announced no more, with nothing sent to the chain.
     opted_out(node).await;
     let s = store::load_settings();
@@ -273,8 +333,13 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
     let (ready, standing) = plan(&routes, &s, signed_in_since());
     tell_preview(&s, &standing);
     let now = store::now();
+    let utc_day = now / 86_400;
     let ready: Vec<String> = {
-        let st = state();
+        let mut st = state();
+        if st.budget_day.is_some_and(|d| d != utc_day) {
+            st.failed.retain(|_, (_, err)| !crate::listing_budget::stopped_for_budget(err));
+        }
+        st.budget_day = Some(utc_day);
         ready.into_iter().filter(|id| st.failed.get(id).is_none_or(|(at, _)| now >= at + RETRY_AFTER)).collect()
     };
     if ready.is_empty() {
@@ -329,14 +394,22 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
             return Vec::new();
         }
     };
+    let recovering: std::collections::HashSet<String> = routes.iter().filter(|r| r.auto_delisted_failure).map(|r| r.id.clone()).collect();
     let mut listed = Vec::new();
-    for id in this_pass(&ready, s.list_per_day(), day.listed) {
-        // Counted before the write: a listing that lands but answers an error still counts against the day. A count
-        // that can't be kept stops the pass: the next one would read the day as not spent and list again.
-        day.listed += 1;
-        if let Err(e) = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day) {
-            store::tell_once(&today_path(), &format!("sharing: nothing more is listed by itself until today's count can be kept: {e}"));
-            break;
+    for (id, is_recovery) in this_pass_entries(&ready, &recovering, s.list_per_day(), day.listed) {
+        // Re-check disk before consuming today's cap or publishing: a call may have failed while site policy or an
+        // earlier route in this pass was running (`decide.delist-on-failure-and-backfill-listing`).
+        if store::load_route(&id).is_none_or(|r| r.stats.consecutive_failures > 0) {
+            continue;
+        }
+        // New listings are counted before the write so a write that lands but answers an error still counts against
+        // today's cap. Failure-recovery relists restore an already-shared listing and do not consume `list_per_day`.
+        if !is_recovery {
+            day.listed += 1;
+            if let Err(e) = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day) {
+                store::tell_once(&today_path(), &format!("sharing: nothing more is listed by itself until today's count can be kept: {e}"));
+                break;
+            }
         }
         match crate::list_route(node, id.clone()).await {
             Ok(_) => {
@@ -345,13 +418,22 @@ pub async fn tick(node: &std::sync::Arc<Node>) -> Vec<String> {
             }
             Err(e) => {
                 let gas = chain::stopped_for_gas(&e);
+                let route_failed = e.starts_with(crate::LIST_REFUSED_FAILING_PREFIX)
+                    || e.starts_with(crate::LIST_REFUSED_MID_PUBLISH_PREFIX);
                 eprintln!("sharing: listing {id}: {e}");
-                let listed_after = counted_after_failure(day.listed, &e);
-                state().failed.insert(id, (if gas { 0 } else { now }, e));
-                if listed_after != day.listed {
-                    day.listed = listed_after;
-                    if let Err(e) = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day) {
-                        store::tell_once(&today_path(), &format!("sharing: today's count wasn't corrected: {e}"));
+                if !route_failed {
+                    // Gas stops break out of the pass immediately (`0` retries once funds arrive); budget-blocked
+                    // relists get a normal `RETRY_AFTER` backoff so lower-ranked free-list routes are never starved,
+                    // while `retry_now()` and UTC day rollover clear them immediately.
+                    state().failed.insert(id, (if gas { 0 } else { now }, e.clone()));
+                }
+                if !is_recovery {
+                    let listed_after = counted_after_failure(day.listed, &e);
+                    if listed_after != day.listed {
+                        day.listed = listed_after;
+                        if let Err(e) = store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &day) {
+                            store::tell_once(&today_path(), &format!("sharing: today's count wasn't corrected: {e}"));
+                        }
                     }
                 }
                 // Out of gas part way: the rest wait for the funds, the most used still first.
@@ -377,12 +459,26 @@ fn said(b: &Blocked) -> String {
     }
 }
 
-/// Wakes the loop's waits when something they wait on may have changed (the start funds arrived).
+/// Wakes the loop's waits when something they wait on may have changed (start funds, budget, or settings).
 pub fn retry_now() {
     let mut st = state();
     st.blocked = None;
     st.said = false;
-    st.failed.retain(|_, (at, _)| *at != 0);
+    st.failed.retain(|_, (at, err)| *at != 0 && !crate::listing_budget::stopped_for_budget(err));
+}
+
+/// Clears retry backoff and wakes the background listing + coin-launch pass immediately
+/// (`decide.delist-on-failure-and-backfill-listing`).
+pub fn wake() {
+    retry_now();
+    WAKE.notify_one();
+}
+
+/// Wakes background backfill when a route previously auto-delisted for failure passes again.
+pub(crate) fn note_recovered(recovered: bool) {
+    if recovered {
+        wake();
+    }
 }
 
 /// What the owner is shown: the mode, today's count against the cap, what stops listing now, and each route's
@@ -413,10 +509,10 @@ pub struct RouteView {
     pub standing: Waiting,
 }
 
-/// When this node went on the network, if it has (`link::on_network_since`): off it now, a route it learned while on
-/// still reads as one it could share, and `blocked` keeps it from listing.
+/// When this node went on the network, if it has (`link::on_network_since`), falling back to `terms::standing`
+/// when no running daemon has populated `link::NODE` yet (for example `unbrowse-node share` from a shell).
 fn signed_in_since() -> Option<u64> {
-    crate::link::joined_since()
+    crate::link::joined_since().or_else(|| (crate::terms::standing(&store::load_settings()) == crate::terms::Standing::Joins).then_some(0))
 }
 
 /// Tells the owner once, in the activity log and the node's output, which routes it will share, when some are waiting
@@ -460,7 +556,7 @@ pub fn previewed() {
     if !s.share_previewed {
         s.share_previewed = true;
         let _ = store::save_settings(&s);
-        retry_now();
+        wake();
     }
 }
 
@@ -495,16 +591,23 @@ fn view_of(routes: Vec<Route>) -> View {
     // What the window shows; the pass that lists refuses an unreadable count (`today`).
     let day = today().unwrap_or_default();
     let per_day = s.list_per_day();
-    // Those an explicit daily cap leaves for later, and those a stop holds back, are said so.
+    // Those an explicit daily cap leaves for later, and those a stop holds back, are said so. Routes recovering from
+    // a failure auto-delist (`auto_delisted_failure`) restore an already-shared listing without consuming `per_day`.
+    let recovering: std::collections::HashSet<&str> = routes.iter().filter(|r| r.auto_delisted_failure).map(|r| r.id.as_str()).collect();
     let room = per_day.map(|cap| cap.saturating_sub(day.listed) as usize);
-    for (i, id) in ready.iter().enumerate() {
+    let mut new_queued = 0usize;
+    for id in &ready {
+        let is_recovery = recovering.contains(id.as_str());
         let w = if let Some((_, e)) = st.failed.get(id) {
             Waiting::Failed { error: e.clone() }
         } else if let Some(b) = &st.blocked {
             Waiting::Blocked { reason: b.clone() }
-        } else if let Some(cap) = per_day.filter(|_| room.is_some_and(|r| i >= r)) {
+        } else if let Some(cap) = per_day.filter(|_| !is_recovery && room.is_some_and(|r| new_queued >= r)) {
             Waiting::CapReached { per_day: cap }
         } else {
+            if !is_recovery {
+                new_queued += 1;
+            }
             Waiting::Queued
         };
         standing.insert(id.clone(), w);
@@ -536,10 +639,146 @@ fn view_of(routes: Vec<Route>) -> View {
 /// has earned it), off keeps it off the network from now on. Turning sharing off delists nothing: a listing already
 /// made stays listed until the owner signs its withdrawal (`delist_route`, R2.16).
 pub async fn share_route(node: &std::sync::Arc<Node>, id: String, on: bool) -> Result<Route, String> {
-    let route = store::update_route(&id, |r| r.share = Some(on))?.ok_or("no such route")?;
+    let route = store::update_route(&id, |r| {
+        r.share = Some(on);
+        if !on {
+            r.auto_delisted_failure = false;
+        }
+    })?
+    .ok_or("no such route")?;
     state().failed.remove(&route.id);
+    if on {
+        // Scoped to this route alone (`plan` bypasses `Waiting::Preview` for `share == Some(true)`): do NOT flip the
+        // global `share_previewed` flag, which would release unrelated default routes from preview hold.
+        wake();
+    }
     node.events.emit("activity", ());
     Ok(route)
+}
+
+/// Single reader deciding whether a completed call on `route` should trigger automatic delisting
+/// (`decide.delist-on-failure-and-backfill-listing`): only for this node's own live listed route when a real call
+/// failed (`!ok && !possible_commit && refused.is_none()`) or drifted into a fresh replacement route (`learned_again`).
+pub(crate) fn auto_delist_reason(route: &Route, res: &crate::run::CallResult) -> Option<String> {
+    if route.fetched.is_some() || !route.listing.as_ref().is_some_and(|l| l.live) {
+        return None;
+    }
+    if !res.ok && !res.possible_commit && res.refused.is_none() {
+        return Some(res.error.clone().unwrap_or_else(|| "the last call failed".into()));
+    }
+    res.learned_again.as_ref().map(|a| format!("the site drifted and the route was learned again as {a}"))
+}
+
+/// Spawns background automatic delisting for one of this node's own live listed routes when `auto_delist_reason` fires.
+/// Shared by both agent (`api/call.rs`) and owner (`main.rs::call_route`) call paths.
+pub(crate) fn spawn_delist_failed(node: &std::sync::Arc<Node>, route: &Route, res: &crate::run::CallResult) -> bool {
+    let Some(why) = auto_delist_reason(route, res) else {
+        return false;
+    };
+    let (node, id, passed_before) = (node.clone(), route.id.clone(), route.stats.passed);
+    tokio::spawn(async move {
+        let _ = delist_failed(&node, id, Some(why), Some(passed_before), false).await;
+    });
+    true
+}
+
+/// The node's own live listings whose last real call failed (`consecutive_failures > 0`), each with the error
+/// recorded (`decide.delist-on-failure-and-backfill-listing`).
+pub fn failed_live(routes: &[Route]) -> Vec<(String, String)> {
+    routes
+        .iter()
+        .filter(|r| r.listing.as_ref().is_some_and(|l| l.live) && r.fetched.is_none() && r.stats.consecutive_failures > 0)
+        .map(|r| (r.id.clone(), r.stats.last_error.clone().unwrap_or_else(|| "the last call failed".into())))
+        .collect()
+}
+
+static FAILED_WITHDRAWAL_TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Clears the once-per-failure activity notice flag once a route is listed again.
+pub fn clear_failure_withdrawal_told(route_id: &str) {
+    let mut told = FAILED_WITHDRAWAL_TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    told.retain(|t| t != route_id);
+}
+
+/// Automatically delists one of this node's own live routes after a real call failure (`!ok && !possible_commit`),
+/// leaving `r.share` untouched and setting `auto_delisted_failure = true` so the route stays eligible to re-list once
+/// repaired and passing again (`decide.delist-on-failure-and-backfill-listing`). Launched route coins stay `Trading`
+/// (`coin.no-expiry`).
+async fn delist_failed(
+    node: &std::sync::Arc<Node>,
+    id: String,
+    why: Option<String>,
+    expected_passed: Option<u64>,
+    require_failing: bool,
+) -> Result<Route, String> {
+    let mut proceed = false;
+    let mut reason_from_route = None;
+    let mut site = String::new();
+    let mut what = String::new();
+    // Atomically verify under the route store lock that this route is still live and has not recovered via a passing
+    // call since the withdrawal was scheduled or snapshotted (`withdraw_failed` / `spawn_delist_failed`), then persist
+    // the failure marker before delisting even if the background `run::record` thread has not flushed yet.
+    let route = store::update_route(&id, |cur| {
+        if cur.fetched.is_some() || !cur.listing.as_ref().is_some_and(|l| l.live) {
+            return;
+        }
+        let recovered = (require_failing && cur.stats.consecutive_failures == 0)
+            || expected_passed.is_some_and(|p| cur.stats.passed > p && cur.stats.consecutive_failures == 0);
+        if recovered {
+            return;
+        }
+        if cur.stats.consecutive_failures == 0 {
+            cur.stats.consecutive_failures = 1;
+        }
+        if cur.stats.last_error.is_none() {
+            cur.stats.last_error = why.clone();
+        }
+        reason_from_route = cur.stats.last_error.clone();
+        site = cur.site.clone();
+        what = cur.what.clone();
+        proceed = true;
+    })?
+    .ok_or("no such route")?;
+    if !proceed {
+        return Ok(route);
+    }
+    let reason = why.or(reason_from_route).unwrap_or_else(|| "the last call failed".into());
+    let done = crate::delist_route_for(node, id.clone(), false).await;
+    // If a passing call arrived while waiting for `_book`, `delist_route_for` aborted cleanly leaving the route live.
+    if done.as_ref().is_ok_and(|r| r.listing.as_ref().is_some_and(|l| l.live)) {
+        return done;
+    }
+    if tell_once(&FAILED_WITHDRAWAL_TOLD, &id) {
+        store::log_activity(&store::Activity {
+            at: store::now(),
+            who: "Node".into(),
+            site,
+            what: format!("Delisted {what}: the route failed when called ({reason}); it will list again once it passes"),
+            kind: "list".into(),
+            result: if done.is_ok() { "done".into() } else { "waiting".into() },
+            ms: None,
+            unb: None,
+            tx: None,
+            note: done.as_ref().err().cloned(),
+        });
+        node.events.emit("activity", ());
+    }
+    done
+}
+
+/// Safety-net pass in `autolist::tick`: delists any live own route still marked failing (`consecutive_failures > 0`),
+/// covering crashes, RPC hiccups, or failures recorded before an immediate background delist completed.
+pub async fn withdraw_failed(node: &std::sync::Arc<Node>) -> Vec<String> {
+    let routes = store::load_routes();
+    let mut withdrawn = Vec::new();
+    for (id, why) in failed_live(&routes) {
+        if let Ok(r) = delist_failed(node, id.clone(), Some(why), None, true).await {
+            if !r.listing.as_ref().is_some_and(|l| l.live) {
+                withdrawn.push(id);
+            }
+        }
+    }
+    withdrawn
 }
 
 /// The node's own live listings whose route would not be listed today (`share::listed_today`), each with why: one made
@@ -887,8 +1126,9 @@ mod tests {
         assert_eq!(plan(&[yours], &s, SIGNED_IN).1["y"], Waiting::OptedOut);
     }
 
-    /// No route is listed before the owner signs in, and a route learned before the sign-in never is, whatever the
-    /// owner says of it; one learned after is, once the owner has seen what the node shares (R1.35, R2.8).
+    /// No route is listed while the node is off the network, and once the node joins, routes learned earlier backfill
+    /// automatically alongside routes learned after, subject to preview approval
+    /// (`decide.delist-on-failure-and-backfill-listing`).
     #[test]
     fn routes_stay_local_until_sign_in_and_list_by_default_after() {
         let s = mode(ShareMode::All);
@@ -897,27 +1137,381 @@ mod tests {
         let mut after = route("after", "b.example", 9, 9);
         after.learned_at = 300;
         let (ready, standing) = plan(&[before.clone(), after.clone()], &s, None);
-        assert!(ready.is_empty(), "no one has signed in");
+        assert!(ready.is_empty(), "off the network");
+        assert_eq!(standing["before"], Waiting::Local { signed_in: false });
         assert_eq!(standing["after"], Waiting::Local { signed_in: false });
 
         let (ready, standing) = plan(&[before.clone(), after.clone()], &s, Some(200));
-        assert_eq!(ready, ["after"], "learned after the sign-in, listed by default");
-        assert_eq!(standing["before"], Waiting::Local { signed_in: true }, "learned before it, kept on the node");
+        assert_eq!(ready, ["after", "before"], "existing routes backfill alongside new ones once on the network");
+        assert_eq!(standing["before"], Waiting::Queued);
+        assert_eq!(standing["after"], Waiting::Queued);
 
-        // The mark made as a route is learned stands over the clock, and the owner can't share a local route.
+        // Even a route stamped `local = Some(true)` while offline backfills once the node is on the network.
         let mut marked = after.clone();
         marked.local = Some(true);
-        marked.share = Some(true);
-        assert!(plan(&[marked], &s, Some(200)).0.is_empty(), "learned before the sign-in, by its mark");
-        let mut unmarked = before.clone();
-        unmarked.local = Some(false);
-        assert_eq!(plan(&[unmarked], &s, Some(200)).0, ["before"], "learned after, by its mark");
+        assert_eq!(plan(&[marked], &s, Some(200)).0, ["after"], "pre-network mark backfills once online");
 
-        // The first listing waits until the owner has been shown what will be shared.
+        // Without explicit enable/approval, the first listing still waits on preview.
         let unseen = Settings { share_previewed: false, ..s };
         let (ready, standing) = plan(&[after], &unseen, Some(200));
         assert!(ready.is_empty());
         assert_eq!(standing["after"], Waiting::Preview);
+    }
+
+    #[test]
+    fn failed_live_route_auto_delists_and_blocks_relist_until_recovered() {
+        let s = mode(ShareMode::All);
+        let mut live = route("broken", "shop.example", 6, 3);
+        live.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
+        assert!(crate::share::listed_today(&live), "healthy live route is served");
+        assert!(failed_live(std::slice::from_ref(&live)).is_empty());
+
+        // Real call failure increments consecutive_failures -> stops local serving immediately and schedules withdraw.
+        live.stats.consecutive_failures = 1;
+        live.stats.last_error = Some("HTTP 500".into());
+        assert!(!crate::share::listed_today(&live), "failing route stops serving immediately");
+        assert_eq!(failed_live(std::slice::from_ref(&live)), vec![("broken".into(), "HTTP 500".into())]);
+
+        // Wire view strips internal bookkeeping so KeptRoute schema stays strict.
+        let shown = live.clone().shown();
+        assert_eq!(shown.stats.consecutive_failures, 0);
+        assert!(!shown.auto_delisted_failure);
+
+        // After auto-delist (`live = false`, `auto_delisted_failure = true`, `share` untouched), autolist holds it off
+        // as `Waiting::Failed` while consecutive_failures > 0.
+        live.listing.as_mut().unwrap().live = false;
+        live.auto_delisted_failure = true;
+        let (ready, standing) = plan(std::slice::from_ref(&live), &s, SIGNED_IN);
+        assert!(ready.is_empty(), "failing route must not re-list");
+        assert_eq!(standing["broken"], Waiting::Failed { error: "HTTP 500".into() });
+
+        // Once repaired and passing again (`passed_at` clears consecutive_failures), it becomes eligible to re-list.
+        live.stats.passed_at(100_000);
+        assert_eq!(live.stats.consecutive_failures, 0);
+        let (ready, standing) = plan(std::slice::from_ref(&live), &s, SIGNED_IN);
+        assert_eq!(ready, ["broken"], "recovered auto-delisted route becomes eligible to re-list");
+        assert_eq!(standing["broken"], Waiting::Queued);
+
+        // Contrast: a manually delisted route (`auto_delisted_failure = false`, `share = None` or `Some(false)`) stays OptedOut.
+        let mut manual = route("manual", "shop.example", 6, 3);
+        manual.listing = Some(Listing { entry_id: "0x3".into(), tx: "0x4".into(), listed_at: 1, live: false });
+        manual.auto_delisted_failure = false;
+        let (ready, standing) = plan(&[manual], &s, SIGNED_IN);
+        assert!(ready.is_empty());
+        assert_eq!(standing["manual"], Waiting::OptedOut, "manual delist still stands");
+
+        // A manually listed route below `RUNS_EARNED` (`share = None`, `passed = 2 < 5` in `Used` mode, even with
+        // global preview still unapproved) that auto-delists on failure restores immediately on its very next passing
+        // call (`passed = 3`), without stalling behind `BelowThreshold` or `Preview` — while `ShareMode::Off` still
+        // holds it off.
+        let used_unpreviewed = Settings { share_routes: ShareMode::Used, share_previewed: false, ..Settings::default() };
+        let mut manual_listed = route("manual-below", "shop.example", 2, 1);
+        manual_listed.listing = Some(Listing { entry_id: "0x5".into(), tx: "0x6".into(), listed_at: 1, live: false });
+        manual_listed.auto_delisted_failure = true;
+        manual_listed.stats.consecutive_failures = 1;
+        manual_listed.stats.last_error = Some("HTTP 404".into());
+        let (ready, standing) = plan(std::slice::from_ref(&manual_listed), &used_unpreviewed, SIGNED_IN);
+        assert!(ready.is_empty());
+        assert_eq!(standing["manual-below"], Waiting::Failed { error: "HTTP 404".into() });
+        manual_listed.stats.passed_at(100_000);
+        assert_eq!(manual_listed.stats.passed, 3, "still below RUNS_EARNED");
+        assert_eq!(manual_listed.stats.consecutive_failures, 0);
+        let (ready, standing) = plan(std::slice::from_ref(&manual_listed), &used_unpreviewed, SIGNED_IN);
+        assert_eq!(ready, ["manual-below"], "recovered manually-listed route queues immediately on its next pass");
+        assert_eq!(standing["manual-below"], Waiting::Queued);
+        let (ready_off, standing_off) = plan(&[manual_listed], &mode(ShareMode::Off), SIGNED_IN);
+        assert!(ready_off.is_empty());
+        assert_eq!(standing_off["manual-below"], Waiting::Off, "ShareMode::Off still holds auto-relist off");
+    }
+
+    #[test]
+    fn pre_network_routes_backfill_when_network_turns_on_without_preview_stall() {
+        let _one = crate::testchain::one_at_a_time_blocking();
+        store::scratch_home("backfill-pre-network");
+        let me = "0x00000000000000000000000000000000000000b1";
+        crate::link::set_node(me);
+
+        // Learn a route while the node is off the network (terms not yet accepted).
+        let mut pre = route("pre-net", "catalog.example", 6, 3);
+        pre.learned_at = 100;
+        let (kept, _) = store::keep_learned(pre).unwrap();
+        assert_eq!(kept.local, Some(true), "recorded as learned while offline");
+        let (ready, standing) = plan(&store::load_routes(), &store::load_settings(), signed_in_since());
+        assert!(ready.is_empty());
+        assert_eq!(standing["pre-net"], Waiting::Local { signed_in: false });
+
+        // Owner accepts terms with network on -> skips 24h preview stall and queues pre-network route immediately.
+        let after_terms = crate::accept_terms(false).unwrap();
+        assert!(after_terms.share_previewed, "explicitly joining network skips 24h preview stall");
+        let since = signed_in_since();
+        assert!(since.is_some(), "node is now on the network");
+        let (ready, standing) = plan(&store::load_routes(), &after_terms, since);
+        assert_eq!(ready, ["pre-net"], "pre-network route backfills immediately");
+        assert_eq!(standing["pre-net"], Waiting::Queued);
+
+        // Likewise when sharing starts Off and owner turns it on via save_settings.
+        store::save_settings(&Settings { share_routes: ShareMode::Off, share_previewed: false, ..after_terms }).unwrap();
+        let saved = crate::save_settings(Settings { share_routes: ShareMode::All, ..store::load_settings() }).unwrap();
+        assert!(saved.share_previewed, "enabling sharing from Off approves preview immediately");
+        let (ready, _) = plan(&store::load_routes(), &saved, since);
+        assert_eq!(ready, ["pre-net"]);
+        *crate::link::NODE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    #[tokio::test]
+    async fn funding_and_enable_wake_background_backfill_loop() {
+        let _one = crate::testchain::one_at_a_time().await;
+        store::scratch_home("backfill-wake");
+        // Clear any leftover stored permit from earlier tests.
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(5), WAKE.notified()).await;
+
+        // `accept_terms(false)` wakes WAKE immediately.
+        crate::accept_terms(false).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), WAKE.notified()).await.is_ok(),
+            "accept_terms(false) must wake background backfill loop"
+        );
+
+        // Turning sharing Off -> Used via `save_settings` wakes WAKE immediately.
+        store::save_settings(&Settings { share_routes: ShareMode::Off, ..store::load_settings() }).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(5), WAKE.notified()).await;
+        crate::save_settings(Settings { share_routes: ShareMode::Used, ..store::load_settings() }).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), WAKE.notified()).await.is_ok(),
+            "enabling sharing in save_settings must wake background backfill loop"
+        );
+
+        // Direct `wake()` (called on faucet / deposit / top_up / link / recovery) wakes WAKE and clears retry backoff.
+        state().blocked = Some(Blocked::NetworkOff);
+        wake();
+        assert!(state().blocked.is_none());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), WAKE.notified()).await.is_ok(),
+            "wake() must notify WAKE"
+        );
+    }
+
+    #[test]
+    fn auto_delist_reason_matches_only_own_live_real_failures_and_drift() {
+        let mut live = route("r1", "shop.example", 6, 3);
+        live.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
+        let base_res = || crate::run::CallResult {
+            ok: true,
+            ms: 10,
+            data: None,
+            error: None,
+            possible_commit: false,
+            retry: None,
+            truncated: None,
+            refused: None,
+            variant: None,
+            fields: None,
+            more: None,
+            browser: false,
+            fell_back: Vec::new(),
+            unheld: None,
+            learned_again: None,
+            records: None,
+            whole: None,
+        };
+        let fail_res = || {
+            let mut r = base_res();
+            r.ok = false;
+            r.error = Some("HTTP 503".into());
+            r
+        };
+        assert_eq!(auto_delist_reason(&live, &base_res()), None, "passing call never delists");
+
+        let fail = fail_res();
+        assert_eq!(auto_delist_reason(&live, &fail).as_deref(), Some("HTTP 503"));
+
+        let mut fail_no_msg = fail_res();
+        fail_no_msg.error = None;
+        assert_eq!(auto_delist_reason(&live, &fail_no_msg).as_deref(), Some("the last call failed"));
+
+        let mut pc = fail_res();
+        pc.possible_commit = true;
+        assert_eq!(auto_delist_reason(&live, &pc), None, "possible_commit never delists");
+
+        let mut refused = fail_res();
+        refused.refused = Some("private host".into());
+        assert_eq!(auto_delist_reason(&live, &refused), None, "refused-before-send never delists");
+
+        let mut drifted = base_res();
+        drifted.learned_again = Some("r2".into());
+        assert!(auto_delist_reason(&live, &drifted).unwrap().contains("r2"));
+
+        let mut not_live = live.clone();
+        not_live.listing.as_mut().unwrap().live = false;
+        assert_eq!(auto_delist_reason(&not_live, &fail), None);
+
+        let mut fetched = live.clone();
+        fetched.fetched = Some(crate::store::Fetched {
+            entry_id: "0x1".into(),
+            route_id: "r1".into(),
+            agent_id: "a".into(),
+            content_id: "c".into(),
+            listed_as: "x".into(),
+            fetched_at: 1,
+        });
+        assert_eq!(auto_delist_reason(&fetched, &fail), None);
+    }
+
+    #[tokio::test]
+    async fn delist_failed_withdraw_failed_and_share_route_handle_edge_cases() {
+        let _one = crate::testchain::one_at_a_time().await;
+        let _home = store::scratch_home("autolist-delist-failed");
+        let node = crate::testchain::node("autolist-df");
+        assert!(delist_failed(&node, "missing".into(), None, None, false).await.is_err());
+
+        let mut plain = route("plain", "shop.example", 6, 3);
+        store::save_route(&plain).unwrap();
+        assert!(delist_failed(&node, "plain".into(), Some("err".into()), None, false).await.is_ok(), "non-live route is a no-op");
+        assert!(withdraw_failed(&node).await.is_empty());
+
+        // Toggle share_route on and off: turning on shares ONLY that route (without flipping global `share_previewed`
+        // for unrelated routes!); turning off clears `auto_delisted_failure`.
+        let mut unrelated = route("unrelated", "other.example", 6, 3);
+        unrelated.local = Some(false);
+        store::save_route(&unrelated).unwrap();
+        plain.local = Some(false);
+        plain.auto_delisted_failure = true;
+        store::save_route(&plain).unwrap();
+        store::save_settings(&crate::terms::acknowledged(
+            Settings { share_routes: ShareMode::Used, share_previewed: false, ..Settings::default() },
+            false,
+        ))
+        .unwrap();
+        let on = share_route(&node, "plain".into(), true).await.unwrap();
+        assert_eq!(on.share, Some(true));
+        assert!(!store::load_settings().share_previewed, "sharing one route must not approve global preview");
+        let (ready, standing) = plan(&[on.clone(), unrelated.clone()], &store::load_settings(), SIGNED_IN);
+        assert_eq!(ready, ["plain"], "explicitly shared route queues immediately");
+        assert_eq!(standing["unrelated"], Waiting::Preview, "unrelated route stays behind preview hold");
+        let off = share_route(&node, "plain".into(), false).await.unwrap();
+        assert_eq!(off.share, Some(false));
+        assert!(!off.auto_delisted_failure);
+
+        // `list_route` refuses any route with `consecutive_failures > 0`, and `counted_after_failure` uncounts both
+        // budget-blocked and failing-route refusals (nothing was sent on chain).
+        let mut failing_unlisted = route("fail-unlisted", "shop.example", 6, 3);
+        failing_unlisted.stats.consecutive_failures = 1;
+        failing_unlisted.stats.last_error = Some("HTTP 502".into());
+        store::save_route(&failing_unlisted).unwrap();
+        let list_err = crate::list_route(&node, "fail-unlisted".into()).await.unwrap_err();
+        assert!(list_err.starts_with(crate::LIST_REFUSED_FAILING_PREFIX), "unexpected error: {list_err}");
+        assert_eq!(counted_after_failure(3, &list_err), 2, "pre-publish failing-route refusal uncounts day cap");
+        assert_eq!(
+            counted_after_failure(3, &format!("{} (HTTP 500); it will list once a call passes", crate::LIST_REFUSED_MID_PUBLISH_PREFIX)),
+            3,
+            "mid-publish failure after publish ran stays counted against day cap"
+        );
+        let budget_err = "today's daily route-listing budget ($0.00 of $0.00 USDC) is spent; the route stays listed for free without upfront spend";
+        assert_eq!(counted_after_failure(3, budget_err), 2, "budget stop uncounts day cap");
+
+        // Budget-blocked relists get `now` backoff so lower-ranked free-list routes are not starved, while
+        // `retry_now()` clears them immediately when budget or settings change.
+        let now = store::now();
+        state().failed.insert("high-relist".into(), (now, budget_err.into()));
+        let eligible: Vec<String> = ["high-relist", "free-new"]
+            .into_iter()
+            .filter(|id| state().failed.get(*id).is_none_or(|(at, _)| now >= at + RETRY_AFTER))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(eligible, ["free-new"], "budget-blocked relist backs off so free-list routes are not starved");
+        retry_now();
+        assert!(!state().failed.contains_key("high-relist"), "retry_now clears budget-blocked relists immediately");
+
+        // Late on-chain auto-delist reconciliation (`auto_delisted_failure = true` persisted before `delistEntry`):
+        // if a passing call clears `consecutive_failures` and `mend_listings` later marks `live = false`, the route
+        // queues to recover rather than turning permanently `OptedOut`.
+        let mut late_mended = route("late-delist", "shop.example", 6, 3);
+        late_mended.listing = Some(Listing { entry_id: "0x9".into(), tx: "0x10".into(), listed_at: 1, live: false });
+        late_mended.auto_delisted_failure = true;
+        late_mended.stats.consecutive_failures = 0;
+        let (ready_late, standing_late) = plan(&[late_mended.clone()], &mode(ShareMode::Used), SIGNED_IN);
+        assert_eq!(ready_late, ["late-delist"], "late auto-delist remains recoverable, never permanently OptedOut");
+        assert_eq!(standing_late["late-delist"], Waiting::Queued);
+
+        // Full daily new-listing cap (`list_per_day = Some(1)`, `listed_today = 1`): recovering an already-shared
+        // route (`auto_delisted_failure = true`) does NOT hit `CapReached` or burn a new-listing slot, while a
+        // brand-new route still respects `CapReached { per_day: 1 }`.
+        let mut brand_new = route("brand-new", "new.example", 6, 3);
+        brand_new.local = Some(false);
+        let recovering_set: std::collections::HashSet<String> = ["late-delist".into()].into_iter().collect();
+        let ready_both = vec!["brand-new".to_string(), "late-delist".to_string()];
+        assert_eq!(
+            this_pass_entries(&ready_both, &recovering_set, Some(1), 1),
+            vec![("late-delist".into(), true)],
+            "recovery bypasses full daily new-listing cap while new route stays capped"
+        );
+        let mut capped = mode(ShareMode::Used);
+        capped.list_per_day = Some(1);
+        store::save_settings(&crate::terms::acknowledged(capped, false)).unwrap();
+        store::write_json(&today_path(), &unbrowse_files::AUTOLIST, &Today { day: store::now() / 86_400, listed: 1 }).unwrap();
+        let v = view_of(vec![brand_new, late_mended]);
+        let st_of = |id: &str| v.routes.iter().find(|r| r.id == id).unwrap().standing.clone();
+        assert_eq!(st_of("late-delist"), Waiting::Queued, "recovered route is Queued even when daily cap is full");
+        assert_eq!(st_of("brand-new"), Waiting::CapReached { per_day: 1 }, "new route still hits CapReached");
+
+        // Stale withdrawal guards: once a passing call clears `consecutive_failures`, neither a stale `withdraw_failed`
+        // snapshot (`require_failing = true`), nor a delayed `spawn_delist_failed` (`passed > expected_passed`), nor
+        // `delist_route_for(..., false)` under `_book` may overwrite the recovery or delist the healthy route.
+        let mut recovered = route("recovered", "shop.example", 5, 2);
+        recovered.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
+        recovered.stats.consecutive_failures = 1;
+        recovered.stats.last_error = Some("HTTP 500".into());
+        recovered.stats.passed_at(store::now()); // passes becomes 6, consecutive_failures resets to 0
+        store::save_route(&recovered).unwrap();
+        let r1 = delist_failed(&node, "recovered".into(), Some("stale snapshot".into()), None, true).await.unwrap();
+        assert_eq!(r1.stats.consecutive_failures, 0, "stale withdraw_failed must not set failures back to 1");
+        assert!(r1.listing.as_ref().is_some_and(|l| l.live), "stale withdraw_failed must not delist recovered route");
+        let r2 = delist_failed(&node, "recovered".into(), Some("stale spawn".into()), Some(5), false).await.unwrap();
+        assert_eq!(r2.stats.consecutive_failures, 0, "delayed spawn_delist_failed must not clobber recovery");
+        assert!(r2.listing.as_ref().is_some_and(|l| l.live), "delayed spawn_delist_failed must not delist recovered route");
+        let r3 = crate::delist_route_for(&node, "recovered".into(), false).await.unwrap();
+        assert!(r3.listing.as_ref().is_some_and(|l| l.live), "delist_route_for(!opt_out) aborts on recovered route");
+        let after_rec = store::load_route("recovered").unwrap();
+        assert_eq!(after_rec.stats.consecutive_failures, 0);
+        assert!(!after_rec.auto_delisted_failure);
+        assert!(after_rec.listing.as_ref().is_some_and(|l| l.live));
+
+        // Live failing route on a node without Settlement still records consecutive_failures >= 1, logs activity once,
+        // and clears the notice flag on `clear_failure_withdrawal_told`.
+        let mut live = route("live-fail", "shop.example", 6, 3);
+        live.listing = Some(Listing { entry_id: "0x1".into(), tx: "0x2".into(), listed_at: 1, live: true });
+        store::save_route(&live).unwrap();
+        clear_failure_withdrawal_told("live-fail");
+        let ok_res = crate::run::CallResult {
+            ok: true,
+            ms: 10,
+            data: None,
+            error: None,
+            possible_commit: false,
+            retry: None,
+            truncated: None,
+            refused: None,
+            variant: None,
+            fields: None,
+            more: None,
+            browser: false,
+            fell_back: Vec::new(),
+            unheld: None,
+            learned_again: None,
+            records: None,
+            whole: None,
+        };
+        assert!(!spawn_delist_failed(&node, &live, &ok_res), "passing call never spawns delist");
+        let fail_res = crate::run::CallResult { ok: false, error: Some("HTTP 500".into()), ..ok_res };
+        assert!(spawn_delist_failed(&node, &live, &fail_res), "failing own live route spawns background delist");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = delist_failed(&node, "live-fail".into(), Some("HTTP 500".into()), None, false).await;
+        let updated = store::load_route("live-fail").unwrap();
+        assert!(updated.stats.consecutive_failures >= 1);
+        assert_eq!(updated.stats.last_error.as_deref(), Some("HTTP 500"));
+        assert!(!crate::share::listed_today(&updated));
+        assert!(withdraw_failed(&node).await.is_empty(), "without Settlement, delist stays pending");
+        clear_failure_withdrawal_told("live-fail");
     }
 
     /// In `used` mode a route waits until the node's agents keep using it, and is listed from the run that crosses
@@ -1126,5 +1720,267 @@ mod tests {
         assert_eq!(delist_all(&node).await.unwrap().len(), 3);
         assert!(plan(&store::load_routes(), &store::load_settings(), SIGNED_IN).0 == ["light"], "only the one never listed waits");
         *STATE.locked() = State::default();
+    }
+
+    /// End-to-end on-chain lifecycle (`decide.delist-on-failure-and-backfill-listing`):
+    /// 1. Pre-network routes stay local while off-network, then backfill & free-list on a $0 wallet as soon as
+    ///    `accept_terms(false)` turns the network on (no 24h preview stall, and manual `list_route` works too).
+    /// 2. Funding (`faucet` + `deposit`) launches and stakes coins for the already-live uncoined listings.
+    /// 3. A real call failure auto-delists locally and on-chain (`spawn_delist_failed` and `withdraw_failed` safety net)
+    ///    while keeping its route coin `trading` (`coin.no-expiry`) and holding standing at `Waiting::Failed`.
+    /// 4. Manual `delist_route` keeps `Waiting::OptedOut`, while an auto-delisted route re-lists automatically once a
+    ///    passing call clears `consecutive_failures`.
+    /// `cargo test -p unbrowse-node-app pre_network_backfill_funding_coin_launch_failure_auto_delist_and_recovery_on_a_local_chain -- --ignored` (needs Anvil).
+    #[tokio::test]
+    #[ignore = "needs Anvil"]
+    async fn pre_network_backfill_funding_coin_launch_failure_auto_delist_and_recovery_on_a_local_chain() {
+        let _one = crate::testchain::one_at_a_time().await;
+        crate::testchain::home("autolist-delist-backfill");
+        let _env = crate::testchain::Env::set(&[("UNBROWSE_DEVNET_PORT", crate::testchain::free_port().to_string()), ("UNBROWSE_DEVNET_FORK", "none".into())]);
+        let node = crate::testchain::node("autolist-delist-backfill");
+        node.chain.start().await.expect("the devnet");
+        *STATE.locked() = State::default();
+        store::save_settings(&Settings { share_routes: ShareMode::Used, peer_network: false, share_previewed: false, terms_accepted: None, ..Settings::default() }).unwrap();
+
+        Box::pin(verify_pre_network_backfill_and_external_funding_wake(&node)).await;
+        Box::pin(verify_failure_auto_delist_and_relist_recovery(&node)).await;
+        Box::pin(verify_below_threshold_and_delayed_delist_recovery(&node)).await;
+        *STATE.locked() = State::default();
+    }
+
+    async fn verify_pre_network_backfill_and_external_funding_wake(node: &std::sync::Arc<Node>) {
+        // Routes learned while off the network (`local: Some(true)`).
+        for (id, passed, days) in [("pre-net", 9, 3), ("manual", 7, 2), ("direct", 1, 1)] {
+            store::save_route(&Route { local: Some(true), ..route(id, &format!("{id}.example"), passed, days) }).unwrap();
+        }
+        assert!(tick(node).await.is_empty(), "off the network: nothing lists");
+        let standing_of = |id: &str| view().routes.into_iter().find(|r| r.id == id).unwrap().standing;
+        assert_eq!(standing_of("pre-net"), Waiting::Local { signed_in: false });
+        assert_eq!(standing_of("manual"), Waiting::Local { signed_in: false });
+
+        // Accepting terms with keep_off=false skips the 24h preview stall and backfills pre-network routes on a $0 wallet.
+        let s = crate::accept_terms(false).unwrap();
+        assert!(s.share_previewed, "explicit network enable approves preview immediately");
+        assert_eq!(tick(node).await, ["pre-net", "manual"], "pre-network routes backfill automatically without preview stall");
+        let listed_direct = crate::list_route(node, "direct".into()).await.expect("manual list_route works for pre-network routes once online");
+        assert!(listed_direct.listing.as_ref().is_some_and(|l| l.live));
+        for id in ["pre-net", "manual", "direct"] {
+            assert!(store::load_route(id).unwrap().listing.as_ref().is_some_and(|l| l.live), "{id} live locally");
+        }
+        let before_fund = crate::chain::coins::holdings(&node.chain, node.key().unwrap()).await.unwrap();
+        assert!(before_fund.coins.is_empty(), "$0 wallet free-lists without launching coins yet");
+        assert!(crate::chain::coins::launch_listed(&node.chain, node.key().unwrap()).await.unwrap().is_empty());
+        assert!(
+            crate::listing::pending_for_funds() || crate::chain::coins::waiting_for_funds(),
+            "$0 wallet with free-listed routes arms external-funding watch"
+        );
+
+        let entry_id_of = |id: &str| {
+            store::load_route(id)
+                .unwrap()
+                .listing
+                .unwrap()
+                .entry_id
+                .parse::<alloy::primitives::FixedBytes<32>>()
+                .unwrap()
+        };
+
+        // External on-chain funding (direct `chain::faucet`, bypassing `main::faucet`'s `FUNDED` notify) wakes
+        // `wait_external_funding` promptly (<= 3s, not 60s), then credits rooted entries and launches + stakes coins.
+        let balances_before = crate::chain::wallet_token_balances(&node.chain, node.key().unwrap()).await;
+        assert!(balances_before.is_some());
+        let node_watch = node.clone();
+        let watcher = tokio::spawn(async move { crate::wait_external_funding(&node_watch, balances_before).await });
+        crate::chain::faucet(&node.chain, node.key().unwrap(), 5000.0).await.expect("direct chain funding");
+        tokio::time::timeout(std::time::Duration::from_secs(4), watcher)
+            .await
+            .expect("wait_external_funding woke within 4s on direct wallet transfer")
+            .unwrap();
+        crate::deposit(node, 1.0).await.expect("deposit funds settlement");
+        let launched = crate::chain::coins::launch_listed(&node.chain, node.key().unwrap()).await.expect("launch_listed");
+        assert!(!launched.is_empty(), "funding launches coins for already-live listings");
+        assert!(
+            !crate::listing::pending_for_funds() && !crate::chain::coins::waiting_for_funds(),
+            "funding watch disarms once all live listings are shown, coined, and staked"
+        );
+        for id in ["pre-net", "manual", "direct"] {
+            assert!(
+                crate::chain::entry_by_hash(&node.chain, entry_id_of(id)).await.unwrap().is_some_and(|(_, e)| e.live),
+                "{id} live on-chain"
+            );
+        }
+        let after_fund = crate::chain::coins::holdings(&node.chain, node.key().unwrap()).await.unwrap();
+        for id in ["pre-net", "manual"] {
+            let h = after_fund.coins.iter().find(|c| c.route_id.as_deref() == Some(id)).expect("coin holding for live listing");
+            assert_eq!(h.state, "trading", "{id} coin launched into trading");
+            assert!(!h.lots.is_empty(), "{id} launch coins staked");
+        }
+    }
+
+    async fn verify_failure_auto_delist_and_relist_recovery(node: &std::sync::Arc<Node>) {
+        let standing_of = |id: &str| view().routes.into_iter().find(|r| r.id == id).unwrap().standing;
+        let entry_id_of = |id: &str| {
+            store::load_route(id)
+                .unwrap()
+                .listing
+                .unwrap()
+                .entry_id
+                .parse::<alloy::primitives::FixedBytes<32>>()
+                .unwrap()
+        };
+        // Real call failure on `pre-net` auto-delists locally and on-chain while leaving its route coin trading (`coin.no-expiry`).
+        let pre_live = store::load_route("pre-net").unwrap();
+        let failed = crate::run::CallResult {
+            ok: false,
+            ms: 25,
+            data: None,
+            error: Some("HTTP 500 upstream broken".into()),
+            possible_commit: false,
+            retry: None,
+            truncated: None,
+            refused: None,
+            variant: None,
+            fields: None,
+            more: None,
+            browser: false,
+            fell_back: Vec::new(),
+            unheld: None,
+            learned_again: None,
+            records: None,
+            whole: None,
+        };
+        assert!(spawn_delist_failed(node, &pre_live, &failed));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        while store::load_route("pre-net").unwrap().listing.as_ref().is_some_and(|l| l.live) {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for background auto-delist");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let pre_after = store::load_route("pre-net").unwrap();
+        assert!(!pre_after.listing.as_ref().unwrap().live, "auto-delisted locally");
+        assert!(pre_after.auto_delisted_failure, "marked auto_delisted_failure");
+        assert_eq!(pre_after.share, None, "owner share preference preserved");
+        assert!(pre_after.stats.consecutive_failures >= 1);
+        assert!(!crate::share::listed_today(&pre_after), "stopped serving immediately");
+        assert!(!crate::chain::entry_by_hash(&node.chain, entry_id_of("pre-net")).await.unwrap().unwrap().1.live, "auto-delisted on-chain");
+        assert!(matches!(standing_of("pre-net"), Waiting::Failed { .. }), "standing shows Failed: {:?}", standing_of("pre-net"));
+        let coin_after = crate::chain::coins::holdings(&node.chain, node.key().unwrap()).await.unwrap();
+        let pre_coin = coin_after.coins.iter().find(|c| c.route_id.as_deref() == Some("pre-net")).unwrap();
+        assert_eq!(pre_coin.state, "trading", "route coin stays trading after delist (coin.no-expiry)");
+
+        // Safety-net pass (`withdraw_failed` inside `tick`) also delists a live route marked failing without spawn.
+        store::update_route("direct", |r| {
+            r.stats.consecutive_failures = 1;
+            r.stats.last_error = Some("HTTP 503".into());
+        })
+        .unwrap();
+        assert!(tick(node).await.is_empty(), "neither pre-net nor direct re-lists while failing");
+        assert!(!store::load_route("direct").unwrap().listing.as_ref().unwrap().live, "withdraw_failed delisted direct locally");
+        assert!(!crate::chain::entry_by_hash(&node.chain, entry_id_of("direct")).await.unwrap().unwrap().1.live, "withdraw_failed delisted direct on-chain");
+
+        // Manual delist on `manual` sets OptedOut and never auto-relists.
+        crate::delist_route(node, "manual".into()).await.unwrap();
+        let man_after = store::load_route("manual").unwrap();
+        assert_eq!(man_after.share, Some(false));
+        assert!(!man_after.auto_delisted_failure);
+        assert_eq!(standing_of("manual"), Waiting::OptedOut);
+        assert!(!crate::chain::entry_by_hash(&node.chain, entry_id_of("manual")).await.unwrap().unwrap().1.live);
+
+        // Direct `list_route` refuses a failing route (`consecutive_failures > 0`) before publishing or crediting.
+        let fail_list_err = crate::list_route(node, "pre-net".into()).await.unwrap_err();
+        assert!(fail_list_err.starts_with(crate::LIST_REFUSED_FAILING_PREFIX), "unexpected error: {fail_list_err}");
+        assert!(!store::load_route("pre-net").unwrap().listing.as_ref().unwrap().live);
+        assert!(!crate::chain::entry_by_hash(&node.chain, entry_id_of("pre-net")).await.unwrap().unwrap().1.live);
+
+        // Passing call on `pre-net` clears consecutive_failures and restores auto-relist eligibility (while manual stays OptedOut).
+        store::update_route("pre-net", |r| r.stats.passed_at(store::now())).unwrap();
+        assert_eq!(standing_of("pre-net"), Waiting::Queued);
+
+        // A failed relist inside `list_route` (here `EntryStep::Theirs` via another contributor's funded node against
+        // the same Anvil deployment) returns an error BEFORE mutating local state: `live` stays false AND
+        // `auto_delisted_failure` stays true so the real owner node still sees it as eligible, never permanent OptedOut!
+        let other = crate::testchain::node("other-lister");
+        *other.chain.deployment.locked() = node.chain.deployment.locked().clone();
+        crate::faucet(&other, 100.0).await.expect("faucet funds other lister on devnet");
+        let relist_err = crate::list_route(&other, "pre-net".into()).await.unwrap_err();
+        assert!(relist_err.contains("another contributor's"), "expected EntryStep::Theirs error, got: {relist_err}");
+        let pre_after_failed_relist = store::load_route("pre-net").unwrap();
+        assert!(!pre_after_failed_relist.listing.as_ref().unwrap().live, "live stays false after failed relist");
+        assert!(pre_after_failed_relist.auto_delisted_failure, "auto_delisted_failure preserved after failed relist");
+        assert_eq!(plan(&[pre_after_failed_relist], &store::load_settings(), SIGNED_IN).0, ["pre-net"], "planner still treats route as eligible, not OptedOut");
+        assert!(!crate::chain::entry_by_hash(&node.chain, entry_id_of("pre-net")).await.unwrap().unwrap().1.live);
+
+        // The real owner node retries via `tick` and succeeds on-chain.
+        assert_eq!(tick(node).await, ["pre-net"], "recovered route auto-relists while manual stays OptedOut and direct stays Failed");
+        let pre_relisted = store::load_route("pre-net").unwrap();
+        assert!(pre_relisted.listing.as_ref().unwrap().live, "re-listed locally");
+        assert!(!pre_relisted.auto_delisted_failure, "flag cleared once re-listed");
+        assert!(crate::chain::entry_by_hash(&node.chain, entry_id_of("pre-net")).await.unwrap().unwrap().1.live, "re-listed on-chain");
+        assert_eq!(standing_of("manual"), Waiting::OptedOut);
+        assert!(matches!(standing_of("direct"), Waiting::Failed { .. }));
+    }
+
+    async fn verify_below_threshold_and_delayed_delist_recovery(node: &std::sync::Arc<Node>) {
+        let standing_of = |id: &str| view().routes.into_iter().find(|r| r.id == id).unwrap().standing;
+        let entry_id_of = |id: &str| {
+            store::load_route(id)
+                .unwrap()
+                .listing
+                .unwrap()
+                .entry_id
+                .parse::<alloy::primitives::FixedBytes<32>>()
+                .unwrap()
+        };
+        // Also verify recovery works even when an explicit daily new-listing cap is already full (`list_per_day = Some(1)`,
+        // `listed_today >= 1`), without burning an extra daily cap slot.
+        let mut capped = store::load_settings();
+        let prev_cap = capped.list_per_day;
+        capped.list_per_day = Some(1);
+        store::save_settings(&capped).unwrap();
+        let listed_before = today().unwrap().listed;
+        assert!(listed_before >= 1, "daily cap of 1 is already full");
+        store::update_route("direct", |r| r.stats.passed_at(store::now())).unwrap();
+        assert_eq!(store::load_route("direct").unwrap().stats.passed, 2);
+        assert_eq!(standing_of("direct"), Waiting::Queued, "below-threshold recovered route queues even under a full daily cap");
+        assert_eq!(tick(node).await, ["direct"], "direct auto-relists on its very next pass even under a full daily cap");
+        assert_eq!(today().unwrap().listed, listed_before, "failure recovery does not consume a daily new-listing slot");
+        capped.list_per_day = prev_cap;
+        store::save_settings(&capped).unwrap();
+        assert!(store::load_route("direct").unwrap().listing.as_ref().unwrap().live, "direct live locally");
+        assert!(!store::load_route("direct").unwrap().auto_delisted_failure);
+        assert!(crate::chain::entry_by_hash(&node.chain, entry_id_of("direct")).await.unwrap().unwrap().1.live, "direct live on-chain");
+
+        // Delayed on-chain withdrawal confirmation race: hold `delistEntry` in Anvil's mempool while a passing call
+        // clears `consecutive_failures`, then resume mining. `delist_route_for` must restore the route live locally
+        // and on-chain immediately once the stale withdrawal confirms, without waiting for the 60s periodic poll.
+        store::update_route("direct", |r| {
+            r.stats.consecutive_failures = 1;
+            r.stats.last_error = Some("HTTP 500".into());
+        })
+        .unwrap();
+        crate::rpc::devnet_cheat("evm_setAutomine", serde_json::json!([false])).await.unwrap();
+        let node_for_delist = node.clone();
+        let delist_task = tokio::spawn(async move { crate::delist_route_for(&node_for_delist, "direct".into(), false).await });
+        let pool_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let pool = crate::rpc::devnet_cheat("txpool_content", serde_json::json!([])).await.unwrap();
+            let has_pending = pool.get("pending").and_then(|p| p.as_object()).is_some_and(|m| !m.is_empty());
+            if has_pending {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < pool_deadline, "timed out waiting for pending delistEntry tx in mempool");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // Passing call lands before `delistEntry` is mined.
+        store::update_route("direct", |r| r.stats.passed_at(store::now())).unwrap();
+        assert_eq!(store::load_route("direct").unwrap().stats.consecutive_failures, 0);
+        crate::rpc::devnet_cheat("evm_setAutomine", serde_json::json!([true])).await.unwrap();
+        let _ = crate::rpc::devnet_cheat("evm_mine", serde_json::json!([])).await;
+        let finished = delist_task.await.unwrap().expect("delayed delist task finishes cleanly");
+        assert!(finished.listing.as_ref().unwrap().live, "in-flight recovery restores listing locally immediately");
+        assert!(!finished.auto_delisted_failure, "auto_delisted_failure cleared after inline relist");
+        let direct_final = store::load_route("direct").unwrap();
+        assert!(direct_final.listing.as_ref().unwrap().live, "persisted live locally");
+        assert_eq!(standing_of("direct"), Waiting::Listed, "standing stays Listed without 60s poll gap");
+        assert!(crate::chain::entry_by_hash(&node.chain, entry_id_of("direct")).await.unwrap().unwrap().1.live, "restored live on-chain immediately");
     }
 }

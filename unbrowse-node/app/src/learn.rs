@@ -7786,6 +7786,7 @@ fn socket_route(session: &unbrowse_learn::session::Session, j: usize, since: f64
         socket: Some(SocketRoute { url, headers, opening, server_first, frame: pieces }),
         fetched: None,
         share: None,
+        auto_delisted_failure: false,
         fields: Vec::new(),
         judged: Default::default(),
         heard: Default::default(),

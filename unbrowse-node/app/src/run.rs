@@ -945,7 +945,8 @@ fn call_with(mut route: store::Route, filled: &crate::vault::Filled, who: &str, 
     // routes' lock, so a later update still starts from this one.
     {
         let (route, error) = (route.clone(), whole.clone());
-        beside(move || record(&route, socket_before, ok, ms, error, learned_fields, healed, said));
+        let counts_as_failure = !ok && !possible_commit && refused.is_none();
+        beside(move || record_call(CallRecord { route: &route, socket_before, ok, counts_as_failure, ms, error, fields: learned_fields, chain: healed, said }));
     }
     log_made(&CallMade::of(&route, ok, ms, &made, unbrowse_learn::judge::requests_made() - model_before));
     // The sighting reads the answer whole, as the site sent it, as a later call for another value is read
@@ -1521,11 +1522,25 @@ fn writes(route: &store::Route) -> bool {
 /// a listed route or the owner's own is repaired too and keeps its place: a listing names a body already published,
 /// which this leaves alone. A route deleted while the call ran stays deleted, and a listing set or ended meanwhile
 /// stays as it was set.
-fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>, said: unbrowse_learn::health::Said) {
+struct CallRecord<'a> {
+    route: &'a store::Route,
+    socket_before: Option<serde_json::Value>,
+    ok: bool,
+    counts_as_failure: bool,
+    ms: u64,
+    error: Option<String>,
+    fields: Option<Vec<String>>,
+    chain: Option<unbrowse_learn::Graph>,
+    said: unbrowse_learn::health::Said,
+}
+
+fn record_call(rec: CallRecord<'_>) {
+    let CallRecord { route, socket_before, ok, counts_as_failure, ms, error, fields, chain, said } = rec;
     let healed = route.socket.clone().filter(|s| serde_json::to_value(s).ok() != socket_before);
     // The graph is read as text only where a heal brought a new one: a route's graph carries its page and scripts
     // (megabytes), and reading it twice on every call was a sixth of the call's own time.
     let graph_before = chain.as_ref().and_then(|_| serde_json::to_value(&route.graph).ok());
+    let mut recovered_auto_delisted = false;
     let kept = store::update_route(&route.id, |now| {
         if let Some(g) = chain.filter(|_| serde_json::to_value(&now.graph).ok() == graph_before) {
             now.graph = g;
@@ -1538,8 +1553,14 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
         }
         now.stats.calls += 1;
         if ok {
+            recovered_auto_delisted = now.auto_delisted_failure || now.stats.consecutive_failures > 0;
             now.stats.passed_at(store::now());
             now.provisional &= !now.stats.sighted();
+        } else if counts_as_failure {
+            // A real call failure (`!ok && !possible_commit && refused.is_none()`) marks the route failing so
+            // `share::listed_today` stops serving it immediately and `autolist` delists and holds it off until it
+            // passes again (`decide.delist-on-failure-and-backfill-listing`).
+            now.stats.consecutive_failures = now.stats.consecutive_failures.saturating_add(1);
         }
         now.stats.last_ms = Some(ms);
         now.stats.last_at = Some(store::now());
@@ -1552,6 +1573,7 @@ fn record(route: &store::Route, socket_before: Option<serde_json::Value>, ok: bo
             }
         }
     });
+    crate::autolist::note_recovered(recovered_auto_delisted);
     if let (true, Ok(Some(r))) = (ok && !browser_shut(), &kept) {
         crate::learn::try_the_page_again(r);
     }
@@ -2156,6 +2178,10 @@ pub(crate) fn test_site(pages: Vec<(&'static str, u16, &'static str, String)>) -
 
 #[cfg(test)]
 mod tests {
+    fn record(route: &crate::store::Route, socket_before: Option<serde_json::Value>, ok: bool, ms: u64, error: Option<String>, fields: Option<Vec<String>>, chain: Option<unbrowse_learn::Graph>, said: unbrowse_learn::health::Said) {
+        super::record_call(super::CallRecord { route, socket_before, ok, counts_as_failure: !ok, ms, error, fields, chain, said });
+    }
+
     #[test]
     fn a_call_for_an_ask_that_said_browser_never_opens_no_browser() {
         crate::browsers::for_this_test(Some("/bin/true".to_string()));
@@ -3103,6 +3129,58 @@ mod tests {
         store::delete_route("r1").unwrap();
         record(&r, None, true, 10, None, None, None, unbrowse_learn::health::Said::Nothing);
         assert!(store::load_route("r1").is_none());
+    }
+
+    #[test]
+    fn record_call_tracks_real_failures_ignores_possible_commit_and_wakes_on_recovery() {
+        store::scratch_home("run-record-failures");
+        let r = route();
+        store::save_route(&r).unwrap();
+
+        // Unconfirmed write timeout (`counts_as_failure = false`) must not increment consecutive_failures.
+        record_call(CallRecord {
+            route: &r,
+            socket_before: None,
+            ok: false,
+            counts_as_failure: false,
+            ms: 15,
+            error: Some("timeout".into()),
+            fields: None,
+            chain: None,
+            said: unbrowse_learn::health::Said::Nothing,
+        });
+        assert_eq!(store::load_route("r1").unwrap().stats.consecutive_failures, 0);
+
+        // Real call failure increments consecutive_failures.
+        record_call(CallRecord {
+            route: &r,
+            socket_before: None,
+            ok: false,
+            counts_as_failure: true,
+            ms: 15,
+            error: Some("HTTP 500".into()),
+            fields: None,
+            chain: None,
+            said: unbrowse_learn::health::Said::Nothing,
+        });
+        assert_eq!(store::load_route("r1").unwrap().stats.consecutive_failures, 1);
+
+        // Passing call on an auto-delisted route resets consecutive_failures to 0 and wakes backfill.
+        store::update_route("r1", |now| now.auto_delisted_failure = true).unwrap();
+        record_call(CallRecord {
+            route: &r,
+            socket_before: None,
+            ok: true,
+            counts_as_failure: false,
+            ms: 12,
+            error: None,
+            fields: None,
+            chain: None,
+            said: unbrowse_learn::health::Said::Answered,
+        });
+        let recovered = store::load_route("r1").unwrap();
+        assert_eq!(recovered.stats.consecutive_failures, 0);
+        assert!(recovered.auto_delisted_failure, "flag stays set until relist clears it");
     }
 
     /// A search's answers differ a little from value to value. One that lacks a small field the route's defaults name is

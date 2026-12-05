@@ -319,6 +319,20 @@ where
     }
 }
 
+/// Whether the owner's settings and remaining daily listing budget permit upfront listing spend right now,
+/// independent of whether the wallet currently holds funds (`decide.delist-on-failure-and-backfill-listing`).
+pub fn upfront_listing_allowed_by_settings() -> bool {
+    let s = store::load_settings();
+    if s.coin_dev_buy_bps == 0 {
+        return false;
+    }
+    let budget = s.listing_budget();
+    let Ok(spent) = spent_today() else {
+        return false;
+    };
+    !budget.is_some_and(|b| remaining_micros(Some(b), spent.spent_micros) == Some(0))
+}
+
 /// Whether this node should spend upfront gas/USDC on eager `Listings.show` + `coin.dev-buy` for a listing right now.
 ///
 /// Returns `false` (free listing mode — zero upfront spend, route earns USDC directly via `Listings.showAndClaim`)
@@ -328,17 +342,14 @@ where
 /// - on a live chain, the wallet is short of gas (`gas_short` is `Some`);
 /// - the wallet holds `$0` / no spendable balance above the gas reserve + dust floor for `plan_dev_buy`.
 pub async fn wallet_can_fund_upfront_listing(chain: &chain::Chain, keys: &(dyn KeyStore + Sync)) -> bool {
-    let s = store::load_settings();
-    if s.coin_dev_buy_bps == 0 {
+    if !upfront_listing_allowed_by_settings() {
         return false;
     }
+    let s = store::load_settings();
     let budget = s.listing_budget();
     let Ok(spent) = spent_today() else {
         return false;
     };
-    if budget.is_some_and(|b| remaining_micros(Some(b), spent.spent_micros) == Some(0)) {
-        return false;
-    }
     if chain::live().is_some() && !matches!(chain::gas_short(keys).await, Ok(None)) {
         return false;
     }

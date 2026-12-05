@@ -541,7 +541,7 @@ network from its next start; `network on` joins as soon as the running node sees
 Whatever that setting says, a node joins only with the current terms acknowledged (`terms::standing`): on the window's
 first-run screen, which also offers keeping it off, or with `unbrowse-node terms accept` on a node with no window. Until
 then it serves its agents and stays off the network, and its health says why. Raising `TERMS_VERSION` holds every node
-off until its owner answers again; routes learned meanwhile stay on the node, as they do for a node kept off.
+off until its owner answers again; routes learned meanwhile stay local while the node is off, and eligible routes backfill once the owner turns the peer network and sharing on (`decide.delist-on-failure-and-backfill-listing`).
 The window has the same switch.
 
 Off the network the node, whether or not it joined before (`link::on_network`):
@@ -549,7 +549,7 @@ Off the network the node, whether or not it joined before (`link::on_network`):
 - writes no node ad, registers no identity, publishes nothing, provides nothing;
 - lists nothing, by itself or when asked (`autolist::Blocked::NetworkOff`, `list_route`);
 - grants no agent key on the chain;
-- keeps what it learns on it for good, also after it joins again (R2.8);
+- keeps what it learns local while off the network; once the owner turns the peer network and sharing on, eligible routes backfill automatically (`decide.delist-on-failure-and-backfill-listing`, replacing R2.8's permanent local lock);
 - can't fetch another node's body, so a network route fails with "the node isn't on the peer network";
 - still learns, calls its own routes, claims what its agents paid for (`claim_loop` runs either way), and sends usage telemetry and bug reports according to their own switches (`telemetry off` / `reports off` turn them off).
 

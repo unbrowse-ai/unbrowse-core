@@ -704,6 +704,9 @@ pub(super) async fn run_route(node: &Arc<Node>, a: &Agent, route: store::Route, 
             report_failed_stake(node, a, &f.entry_id);
         }
     }
+    // Own live listed route failed a real call or drifted: automatically delist in the background
+    // (`decide.delist-on-failure-and-backfill-listing`).
+    crate::autolist::spawn_delist_failed(node, &route, &r);
     let mut paid = None;
     let mut note = None;
     let mut unbilled = None;
